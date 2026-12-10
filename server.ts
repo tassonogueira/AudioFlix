@@ -61,7 +61,7 @@ async function ensurePoTokenProvider(): Promise<void> {
 // Helper universal de argumentos yt-dlp (PO Token Provider + JS Runtime + Chunking + Cookies)
 function getYtDlpBaseArgs(extraArgs: string[] = []): string[] {
   const args: string[] = [
-    '--js-runtimes', 'node:/usr/local/bin/node',
+    '--js-runtimes', `node:${process.execPath}`,
     '-4',
     '--http-chunk-size', '10485760',
     '--buffer-size', '16K'
@@ -77,7 +77,8 @@ function getYtDlpBaseArgs(extraArgs: string[] = []): string[] {
 }
 
 const app = express();
-const PORT = 3000;
+app.set('trust proxy', 1);
+const PORT = Number(process.env.PORT) || 3000;
 
 // Suporte a payloads de grande capacidade (sincronização de playlists e lotes de download)
 app.use(express.json({ limit: '100mb' }));
@@ -1756,7 +1757,7 @@ app.get('/api/youtube/stream-url', async (req, res) => {
 
     const cookiesPath = path.resolve(process.cwd(), 'cookies.txt');
     const ytdlpStreamArgs = [
-      '--js-runtimes', 'node:/usr/local/bin/node',
+      '--js-runtimes', `node:${process.execPath}`,
       '-4',
       '--http-chunk-size', '10485760',
       '--buffer-size', '16K',
@@ -2813,10 +2814,66 @@ app.post('/api/user/sync', (req, res) => {
   }
 });
 
-// Inicia servidor com Vite Dev Middlewares
+// Health check e suporte automático a TWA / Digital Asset Links (APK Android em tela cheia)
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    if (process.env.ANDROID_ASSETLINKS_JSON) {
+      const parsed = JSON.parse(process.env.ANDROID_ASSETLINKS_JSON);
+      return res.json(parsed);
+    }
+
+    const pkg = process.env.ANDROID_PACKAGE_NAME?.trim();
+    const fpsRaw = process.env.ANDROID_SHA256_FINGERPRINTS?.trim();
+    if (pkg && fpsRaw) {
+      const fingerprints = fpsRaw
+        .split(',')
+        .map((fp) => fp.trim())
+        .filter(Boolean);
+      if (fingerprints.length > 0) {
+        return res.json([
+          {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: pkg,
+              sha256_cert_fingerprints: fingerprints
+            }
+          }
+        ]);
+      }
+    }
+
+    const candidatePaths = [
+      path.resolve(process.cwd(), 'dist/.well-known/assetlinks.json'),
+      path.resolve(process.cwd(), 'public/.well-known/assetlinks.json')
+    ];
+    for (const filePath of candidatePaths) {
+      if (fs.existsSync(filePath)) {
+        const raw = fs.readFileSync(filePath, 'utf-8');
+        return res.type('application/json').send(raw);
+      }
+    }
+  } catch (err) {
+    console.warn('Aviso ao carregar assetlinks.json:', err);
+  }
+  return res.json([]);
+});
+
+// Inicia servidor com Vite Dev Middlewares ou dist em produção
 async function start() {
   ensurePoTokenProvider().catch(() => {});
-  if (process.env.NODE_ENV !== 'production') {
+  const isBuiltBundle = process.argv[1]?.replace(/\\/g, '/').endsWith('dist/server.js');
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.resolve(distDir, 'index.html');
+  const isProduction =
+    process.env.NODE_ENV === 'production' || (Boolean(isBuiltBundle) && fs.existsSync(distIndex));
+
+  if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -2851,9 +2908,9 @@ async function start() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static('dist'));
+    app.use(express.static(distDir, { dotfiles: 'allow' }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve('dist/index.html'));
+      res.sendFile(distIndex);
     });
   }
 
