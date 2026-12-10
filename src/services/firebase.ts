@@ -28,9 +28,30 @@ googleProvider.setCustomParameters({
   prompt: 'select_account'
 });
 
-// Instância do Cloud Firestore com o databaseId configurado
-export const db = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+// Escopo mínimo (somente leitura) para listar e reproduzir músicas do Google Drive
+export const SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
+
+// Provider dedicado do Google Drive (reutiliza a mesma instância auth do Firebase)
+export const googleDriveProvider = new GoogleAuthProvider();
+SCOPES.forEach((scope) => googleDriveProvider.addScope(scope));
+googleDriveProvider.setCustomParameters({
+  prompt: 'select_account'
+});
+
+// Cache EXCLUSIVAMENTE em memória do token de acesso (nunca salvo em localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let isSigningInDrive = false;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user && !isSigningInDrive) {
+    cachedDriveAccessToken = null;
+  }
+});
+
+// Instância do Cloud Firestore com o databaseId configurado (quando presente)
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId
+  ? getFirestore(app, firestoreDatabaseId)
   : getFirestore(app);
 
 // Validação de conexão conforme padrão do Firebase SDK
@@ -54,9 +75,36 @@ export async function signInWithGooglePopup(): Promise<User> {
 }
 
 /**
- * Encerra a sessão da Conta Google
+ * Autentica o usuário com permissão somente leitura no Google Drive e guarda o token apenas em memória
+ */
+export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+  isSigningInDrive = true;
+  try {
+    const result = await signInWithPopup(auth, googleDriveProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Não foi possível obter autorização temporária para ler o Google Drive.');
+    }
+    cachedDriveAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedDriveAccessToken };
+  } finally {
+    isSigningInDrive = false;
+  }
+}
+
+export function getDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
+
+/**
+ * Encerra a sessão da Conta Google e limpa o token do Google Drive da memória
  */
 export async function signOutGoogle(): Promise<void> {
+  cachedDriveAccessToken = null;
   await signOut(auth);
 }
 

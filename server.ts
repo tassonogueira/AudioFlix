@@ -15,11 +15,66 @@ import {
 
 const execFilePromise = promisify(execFile);
 const ytDlpPath = path.resolve(process.cwd(), 'bin/yt-dlp');
+const bgutilPotPath = path.resolve(process.cwd(), 'bin/bgutil-pot');
+const pluginsDir = path.resolve(process.cwd(), 'plugins');
+
 try {
   if (fs.existsSync(ytDlpPath)) {
     fs.chmodSync(ytDlpPath, 0o755);
   }
+  if (fs.existsSync(bgutilPotPath)) {
+    fs.chmodSync(bgutilPotPath, 0o755);
+    try {
+      if (!fs.existsSync('/usr/local/bin/bgutil-pot')) {
+        fs.symlinkSync(bgutilPotPath, '/usr/local/bin/bgutil-pot');
+      }
+    } catch {}
+  }
 } catch {}
+
+// Helper para garantir que o PO Token Provider HTTP está ativo
+async function ensurePoTokenProvider(): Promise<void> {
+  try {
+    const res = await fetch('http://127.0.0.1:4416/ping', { signal: AbortSignal.timeout(1000) });
+    if (res.ok) {
+      console.log('[POT Provider] Servidor bgutil-pot já ativo na porta 4416');
+      return;
+    }
+  } catch {}
+
+  if (fs.existsSync(bgutilPotPath)) {
+    console.log('[POT Provider] Iniciando servidor bgutil-pot na porta 4416...');
+    try {
+      const child = spawn(bgutilPotPath, ['server', '-p', '4416', '--host', '127.0.0.1'], {
+        detached: true,
+        stdio: 'ignore'
+      });
+      child.unref();
+      await new Promise(r => setTimeout(r, 1000));
+      console.log('[POT Provider] Servidor bgutil-pot iniciado com sucesso na porta 4416');
+    } catch (err: any) {
+      console.warn('[POT Provider] Aviso ao iniciar daemon bgutil-pot:', err.message);
+    }
+  }
+}
+
+// Helper universal de argumentos yt-dlp (PO Token Provider + JS Runtime + Chunking + Cookies)
+function getYtDlpBaseArgs(extraArgs: string[] = []): string[] {
+  const args: string[] = [
+    '--js-runtimes', 'node:/usr/local/bin/node',
+    '-4',
+    '--http-chunk-size', '10485760',
+    '--buffer-size', '16K'
+  ];
+  if (fs.existsSync(pluginsDir)) {
+    args.push('--plugin-dirs', pluginsDir);
+  }
+  const cookiesPath = path.resolve(process.cwd(), 'cookies.txt');
+  if (fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 50) {
+    args.unshift('--cookies', cookiesPath);
+  }
+  return [...args, ...extraArgs];
+}
 
 const app = express();
 const PORT = 3000;
@@ -416,7 +471,23 @@ async function downloadViaExternalConverter(
   }
 }
 
-// Extração de áudio diretamente dos vídeos do YouTube (Conforme solicitado, sem SoundCloud / propagandas)
+class TrackDownloadUnavailableError extends Error {
+  statusCode = 422;
+  code = 'DOWNLOAD_UNAVAILABLE';
+  youtubeId?: string;
+  youtubeUrl?: string;
+
+  constructor(message: string, youtubeId?: string) {
+    super(message);
+    this.name = 'TrackDownloadUnavailableError';
+    if (youtubeId) {
+      this.youtubeId = youtubeId;
+      this.youtubeUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
+    }
+  }
+}
+
+// Extração de áudio completo em MP3 (cache -> YouTube direto -> fallback SoundCloud completo -> API externa)
 async function downloadFullTrackAsMp3(
   title: string,
   artist: string,
@@ -455,7 +526,7 @@ async function downloadFullTrackAsMp3(
   const cacheKey = getCacheKey(cleanArtist, cleanSong, `${videoId || ''}_${quality}_${isVideo ? 'vid' : 'aud'}`);
   const cachedFilePath = path.join(CACHE_DIR, `${cacheKey}.${ext}`);
 
-  // 1. Verifica se já existe em cache local
+  // 1. Verifica se já existe em cache local (MP3/MP4 ou converte M4A/WEBM do streaming)
   if (fs.existsSync(cachedFilePath)) {
     try {
       const stat = fs.statSync(cachedFilePath);
@@ -465,29 +536,41 @@ async function downloadFullTrackAsMp3(
     } catch {}
   }
 
+  if (!isVideo) {
+    const streamCacheKey = getCacheKey(cleanArtist, cleanSong, `${videoId || ''}_192_aud`);
+    const altKeys = [cacheKey, streamCacheKey];
+    for (const key of altKeys) {
+      for (const srcExt of ['m4a', 'webm', 'ogg']) {
+        const srcPath = path.join(CACHE_DIR, `${key}.${srcExt}`);
+        if (fs.existsSync(srcPath) && fs.statSync(srcPath).size > 200000) {
+          try {
+            const tempMp3 = `/tmp/conv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.mp3`;
+            await execFilePromise('ffmpeg', ['-y', '-i', srcPath, '-vn', '-ab', `${quality}k`, '-ar', '44100', tempMp3], { timeout: 30000 });
+            if (fs.existsSync(tempMp3) && fs.statSync(tempMp3).size > 150000) {
+              try { fs.copyFileSync(tempMp3, cachedFilePath); } catch {}
+              return { filePath: tempMp3, safeFilename, size: fs.statSync(tempMp3).size, isVideo: false };
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+
   const tempBase = `/tmp/dl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const outPattern = `${tempBase}.%(ext)s`;
   const finalFile = `${tempBase}.${ext}`;
 
-  // Configurações do yt-dlp com buffer e chunking otimizados
+  // Configurações do yt-dlp com PO Token Provider, buffer e chunking otimizados
   const ytArgs: string[] = isVideo
-    ? [
-        '--js-runtimes', 'node:/usr/local/bin/node',
-        '-4',
-        '--http-chunk-size', '10485760',
-        '--buffer-size', '16K',
+    ? getYtDlpBaseArgs([
         '-f', 'bestvideo+bestaudio/best',
         '--recode-video', 'mp4',
         '--no-playlist',
         '--no-warnings',
         '--ignore-errors',
         '-o', outPattern
-      ]
-    : [
-        '--js-runtimes', 'node:/usr/local/bin/node',
-        '-4',
-        '--http-chunk-size', '10485760',
-        '--buffer-size', '16K',
+      ])
+    : getYtDlpBaseArgs([
         '-f', 'bestaudio/best',
         '-x',
         '--audio-format', 'mp3',
@@ -496,20 +579,17 @@ async function downloadFullTrackAsMp3(
         '--no-warnings',
         '--ignore-errors',
         '-o', outPattern
-      ];
+      ]);
 
-  // Se houver cookies.txt salvo, injeta nas chamadas do yt-dlp
   const cookiesPath = path.resolve(process.cwd(), 'cookies.txt');
   const hasValidCookies = fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 50;
   if (hasValidCookies) {
-    ytArgs.unshift('--cookies', cookiesPath);
     console.log('[YouTube Engine] Usando cookies.txt autenticado');
   }
 
-  // ESTRATÉGIA 1 (PRIORIDADE ALTA COM COOKIES): Download direto do YouTube por Video ID via yt-dlp
-  // Com cookies válidos, a extração direta do YouTube é executada em ~1 a 3 segundos
-  if (videoId && hasValidCookies) {
-    console.log(`[YouTube Engine] Tentando extração direta autenticada yt-dlp (VideoID: ${videoId})...`);
+  // ESTRATÉGIA 1 (RÁPIDA): Download direto do YouTube por Video ID via yt-dlp
+  if (videoId) {
+    console.log(`[YouTube Engine] Tentando extração direta yt-dlp (VideoID: ${videoId})...`);
     const ok = await runDownloadAttempt(
       ytArgs,
       `https://www.youtube.com/watch?v=${videoId}`,
@@ -517,82 +597,7 @@ async function downloadFullTrackAsMp3(
       tempBase,
       isVideo,
       quality,
-      35000
-    );
-
-    if (ok && fs.existsSync(finalFile)) {
-      const stat = fs.statSync(finalFile);
-      console.log(`[YouTube Engine] Sucesso com YouTube Direct autenticado yt-dlp! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-      try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-      return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-    }
-  }
-
-  // ESTRATÉGIA 2: Extração direta via API Backend (Loader.to / Conversor Externo)
-  if (videoId) {
-    console.log(`[YouTube Engine] Tentando API de conversão direta para VideoID: ${videoId}...`);
-    const okApi = await downloadViaExternalConverter(videoId, isVideo, quality, finalFile);
-    if (okApi && fs.existsSync(finalFile)) {
-      const stat = fs.statSync(finalFile);
-      if (stat.size > 100000) {
-        console.log(`[YouTube Engine] Sucesso com API Backend no vídeo (${videoId})! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-        try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-        return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-      }
-    }
-  }
-
-  // Se não foi fornecido videoId direto, busca no YouTube pelo vídeo correspondente exato e converte
-  if (!videoId && queries.length > 0) {
-    try {
-      const ytQuery = `${cleanArtist} ${cleanSong}`.trim();
-      console.log(`[YouTube Engine] Buscando vídeo correspondente no YouTube para "${ytQuery}"...`);
-      const searchRes = await yts(ytQuery);
-      const topVideo = searchRes.videos?.[0];
-      if (topVideo?.videoId) {
-        console.log(`[YouTube Engine] Vídeo do YouTube localizado: "${topVideo.title}" (${topVideo.videoId}). Baixando...`);
-        if (hasValidCookies) {
-          const ok = await runDownloadAttempt(
-            ytArgs,
-            `https://www.youtube.com/watch?v=${topVideo.videoId}`,
-            finalFile,
-            tempBase,
-            isVideo,
-            quality,
-            35000
-          );
-          if (ok && fs.existsSync(finalFile)) {
-            const stat = fs.statSync(finalFile);
-            try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-            return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-          }
-        }
-        const okApi = await downloadViaExternalConverter(topVideo.videoId, isVideo, quality, finalFile);
-        if (okApi && fs.existsSync(finalFile)) {
-          const stat = fs.statSync(finalFile);
-          if (stat.size > 100000) {
-            console.log(`[YouTube Engine] Sucesso na conversão do vídeo do YouTube! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-            try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-            return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-          }
-        }
-      }
-    } catch (e: any) {
-      console.warn('[YouTube Engine] Aviso na busca preliminar YouTube:', e.message);
-    }
-  }
-
-  // ESTRATÉGIA 3: Download direto do YouTube por Video ID via yt-dlp (Fallback)
-  if (videoId) {
-    console.log(`[YouTube Engine] Tentando extração local yt-dlp fallback (VideoID: ${videoId})...`);
-    const ok = await runDownloadAttempt(
-      ytArgs,
-      `https://www.youtube.com/watch?v=${videoId}`,
-      finalFile,
-      tempBase,
-      isVideo,
-      quality,
-      45000
+      15000
     );
 
     if (ok && fs.existsSync(finalFile)) {
@@ -603,28 +608,73 @@ async function downloadFullTrackAsMp3(
     }
   }
 
-  // ESTRATÉGIA 3: Busca por candidatos no YouTube via yt-search e download dos vídeos alternativos
+  // ESTRATÉGIA 2 (ÁUDIO RÁPIDO E SEM BLOQUEIO DE IP): SoundCloud MP3 completo quando YouTube bloqueia o IP
+  if (!isVideo && queries.length > 0) {
+    for (const q of queries.slice(0, 2)) {
+      if (!q || q.length < 2) continue;
+      console.log(`[Audio Engine] Baixando MP3 completo via fallback rápido SoundCloud: "${q}"`);
+      const ok = await runDownloadAttempt(
+        [
+          '-4',
+          '-f', 'bestaudio[format_id!*=preview][url!*=preview]/bestaudio[format_id!*=preview]',
+          '--match-filter', 'duration > 75 & !is_live',
+          '-x',
+          '--audio-format', 'mp3',
+          '--audio-quality', quality,
+          '--no-playlist',
+          '--no-warnings',
+          '--ignore-errors',
+          '--max-downloads', '1',
+          '-o', outPattern
+        ],
+        `scsearch8:${q}`,
+        finalFile,
+        tempBase,
+        false,
+        quality,
+        45000
+      );
+
+      if (ok && fs.existsSync(finalFile)) {
+        const stat = fs.statSync(finalFile);
+        console.log(`[Audio Engine] Sucesso no download MP3 via SoundCloud! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
+        try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+        return { filePath: finalFile, safeFilename, size: stat.size, isVideo: false };
+      }
+    }
+  }
+
+  // ESTRATÉGIA 3: Extração via API Backend (Loader.to / Conversor Externo)
+  let resolvedYtId = videoId;
+  if (!resolvedYtId && queries.length > 0) {
+    try {
+      const ytQuery = `${cleanArtist} ${cleanSong}`.trim();
+      const searchRes = await yts(ytQuery);
+      resolvedYtId = searchRes.videos?.[0]?.videoId;
+    } catch {}
+  }
+
+  if (resolvedYtId) {
+    console.log(`[YouTube Engine] Tentando API de conversão direta para VideoID: ${resolvedYtId}...`);
+    const okApi = await downloadViaExternalConverter(resolvedYtId, isVideo, quality, finalFile);
+    if (okApi && fs.existsSync(finalFile)) {
+      const stat = fs.statSync(finalFile);
+      if (stat.size > 100000) {
+        console.log(`[YouTube Engine] Sucesso com API Backend (${resolvedYtId})! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
+        try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+        return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
+      }
+    }
+  }
+
+  // ESTRATÉGIA 4: Último recurso — vídeos alternativos do YouTube (máximo 2 para evitar timeout)
   if (queries.length > 0) {
     try {
       const ytQuery = `${cleanArtist} ${cleanSong}`.trim();
-      console.log(`[YouTube Engine] Buscando vídeos alternativos no YouTube: "${ytQuery}"`);
       const searchRes = await yts(ytQuery);
-      const candidates = (searchRes.videos || []).slice(0, 5).map(v => v.videoId).filter(id => id && id !== videoId);
+      const candidates = (searchRes.videos || []).slice(0, 3).map(v => v.videoId).filter(id => id && id !== resolvedYtId).slice(0, 2);
 
       for (const altId of candidates) {
-        // Tenta primeiro via API
-        const okApi = await downloadViaExternalConverter(altId, isVideo, quality, finalFile);
-        if (okApi && fs.existsSync(finalFile)) {
-          const stat = fs.statSync(finalFile);
-          if (stat.size > 100000) {
-            console.log(`[YouTube Engine] Sucesso com vídeo alternativo via API (${altId})! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-            try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-            return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-          }
-        }
-
-        // Tenta via yt-dlp
-        console.log(`[YouTube Engine] Extraindo do vídeo YouTube com yt-dlp: https://www.youtube.com/watch?v=${altId}`);
         const ok = await runDownloadAttempt(
           ytArgs,
           `https://www.youtube.com/watch?v=${altId}`,
@@ -632,12 +682,10 @@ async function downloadFullTrackAsMp3(
           tempBase,
           isVideo,
           quality,
-          35000
+          18000
         );
-
-        if (ok) {
+        if (ok && fs.existsSync(finalFile)) {
           const stat = fs.statSync(finalFile);
-          console.log(`[YouTube Engine] Sucesso com vídeo alternativo do YouTube (${altId})! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
           try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
           return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
         }
@@ -647,65 +695,16 @@ async function downloadFullTrackAsMp3(
     }
   }
 
-  // ESTRATÉGIA 3: yt-dlp ytsearch direto no YouTube
-  for (const q of queries.slice(0, 2)) {
-    if (!q || q.length < 2) continue;
-    console.log(`[YouTube Engine] Tentando yt-dlp ytsearch no YouTube: ${q}`);
-    const ok = await runDownloadAttempt(
-      ytArgs,
-      `ytsearch1:${q}`,
-      finalFile,
-      tempBase,
-      isVideo,
-      quality,
-      40000
-    );
-
-    if (ok) {
-      const stat = fs.statSync(finalFile);
-      console.log(`[YouTube Engine] Sucesso com ytsearch YouTube! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-      try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-      return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-    }
-  }
-
-  // ESTRATÉGIA 4: Fallback de Segurança - Caso o YouTube bloqueie por IP de datacenter nesta faixa, busca áudio limpo
-  for (const q of queries.slice(0, 2)) {
-    if (!q || q.length < 2) continue;
-    console.log(`[Audio Engine] Fallback de segurança para query limpa: ${q}`);
-    const ok = await runDownloadAttempt(
-      [
-        '-x',
-        '--audio-format', 'mp3',
-        '--audio-quality', quality,
-        '--no-playlist',
-        '--no-warnings',
-        '--ignore-errors',
-        '--max-downloads', '1',
-        '-o', outPattern
-      ],
-      `scsearch3:${q}`,
-      finalFile,
-      tempBase,
-      isVideo,
-      quality,
-      35000
-    );
-
-    if (ok) {
-      const stat = fs.statSync(finalFile);
-      console.log(`[Audio Engine] Sucesso no fallback de áudio! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-      try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
-      return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
-    }
-  }
-
   // Limpa arquivos residuais se tudo falhar
   try {
     if (fs.existsSync(finalFile)) fs.unlinkSync(finalFile);
   } catch {}
 
-  throw new Error(`Não foi possível extrair o áudio do YouTube para a faixa (${cleanArtist} - ${cleanSong}). Servidor de vídeo temporariamente ocupado.`);
+  const label = cleanArtist ? `${cleanArtist} - ${cleanSong}` : cleanSong;
+  throw new TrackDownloadUnavailableError(
+    `Download direto indisponível para "${label}" no servidor. Use o botão "Copiar link do YouTube".`,
+    resolvedYtId || undefined
+  );
 }
 
 // 2.1 Rota de Download Direto de Áudio / MP3 100% Completo (Extraído do YouTube)
@@ -751,6 +750,15 @@ app.get('/api/youtube/download', async (req, res) => {
     readStream.on('close', cleanup);
     readStream.on('error', cleanup);
   } catch (error: any) {
+    if (error instanceof TrackDownloadUnavailableError) {
+      console.warn(`[Download] Indisponível em /api/youtube/download: ${error.message}`);
+      return res.status(422).json({
+        error: error.message,
+        code: error.code,
+        youtubeId: error.youtubeId || null,
+        youtubeUrl: error.youtubeUrl || null
+      });
+    }
     console.error('Erro na rota /api/youtube/download:', error);
     res.status(500).json({
       error: 'Falha ao processar download do YouTube',
@@ -800,6 +808,15 @@ app.get('/api/music/download-full-track', async (req, res) => {
     readStream.on('close', cleanup);
     readStream.on('error', cleanup);
   } catch (error: any) {
+    if (error instanceof TrackDownloadUnavailableError) {
+      console.warn(`[Download] Indisponível em /api/music/download-full-track: ${error.message}`);
+      return res.status(422).json({
+        error: error.message,
+        code: error.code,
+        youtubeId: error.youtubeId || null,
+        youtubeUrl: error.youtubeUrl || null
+      });
+    }
     console.error('Erro na rota /api/music/download-full-track:', error);
     res.status(500).json({
       error: 'Erro ao gerar MP3 completo do YouTube',
@@ -922,27 +939,19 @@ async function resolveDirectAudioStreamUrl(videoId: string, title?: string, arti
     return cached.url;
   }
 
-  // 1. Resolução ultrarrápida com yt-dlp (com suporte a cookies e chunking otimizado)
+  // 1. Resolução ultrarrápida com yt-dlp (com PO Token Provider, cookies e chunking otimizado)
   const ytDlpPromise = (async (): Promise<string | null> => {
     try {
-      const cookiesPath = path.resolve(process.cwd(), 'cookies.txt');
-      const args = [
-        '--js-runtimes', 'node:/usr/local/bin/node',
-        '-4',
-        '--http-chunk-size', '10485760',
-        '--buffer-size', '16K',
+      const args = getYtDlpBaseArgs([
         '-g',
         '-f', 'ba/b/140/251/18',
         '--no-playlist',
-        '--no-warnings'
-      ];
-      if (fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 50) {
-        args.unshift('--cookies', cookiesPath);
-      }
-      args.push(`https://www.youtube.com/watch?v=${videoId}`);
+        '--no-warnings',
+        `https://www.youtube.com/watch?v=${videoId}`
+      ]);
 
       const { stdout } = await execFilePromise(ytDlpPath, args, {
-        timeout: 6500,
+        timeout: 5500,
         env: { ...process.env, PYTHONWARNINGS: 'ignore' }
       });
       const urlMatch = stdout.match(/https:\/\/[^\s"'\n\r]+/);
@@ -974,7 +983,7 @@ async function resolveDirectAudioStreamUrl(videoId: string, title?: string, arti
       });
       const urlMatch = stdout.match(/https:\/\/[^\s"'\n\r]+/);
       const url = urlMatch ? urlMatch[0] : null;
-      if (url && (url.includes('/preview/') || url.includes('preview-media') || url.includes('.128.mp3?Policy='))) {
+      if (url && (url.includes('.m3u8') || url.includes('/preview/') || url.includes('preview-media') || url.includes('.128.mp3?Policy='))) {
         return null;
       }
       return url;
@@ -1308,20 +1317,36 @@ app.get('/api/music/stream-audio', async (req, res) => {
             });
 
             // Streaming Progressivo com Desacoplamento de Backpressure
-            const isFullStream = !clientRange || clientRange.startsWith('bytes=0-');
+            // Só grava no cache se for o fluxo COMPLETO (bytes=0- aberto, nunca bytes=0-65535) e se terminar sem aborto
+            const isFullStream = !clientRange || clientRange.trim() === 'bytes=0-';
+            const expectedLen = cl ? parseInt(cl, 10) : 0;
             if (isFullStream && !fs.existsSync(targetCachePath)) {
               const tempWritingPath = `${targetCachePath}.pipe_${Date.now()}`;
               const diskWriteStream = fs.createWriteStream(tempWritingPath);
+              let remoteCompleted = false;
+              let remoteAborted = false;
+
+              req.once('close', () => {
+                if (!remoteCompleted) {
+                  remoteAborted = true;
+                  try { diskWriteStream.destroy(); } catch {}
+                  try { if (fs.existsSync(tempWritingPath)) fs.unlinkSync(tempWritingPath); } catch {}
+                }
+              });
 
               webStream.pipe(res);
 
               webStream.on('data', (chunk) => {
-                try { diskWriteStream.write(chunk); } catch {}
+                if (!remoteAborted) {
+                  try { diskWriteStream.write(chunk); } catch {}
+                }
               });
               webStream.on('end', () => {
+                remoteCompleted = !remoteAborted;
                 try { diskWriteStream.end(); } catch {}
               });
               webStream.on('error', () => {
+                remoteAborted = true;
                 try {
                   diskWriteStream.destroy();
                   if (fs.existsSync(tempWritingPath)) fs.unlinkSync(tempWritingPath);
@@ -1329,9 +1354,11 @@ app.get('/api/music/stream-audio', async (req, res) => {
               });
               diskWriteStream.on('finish', () => {
                 try {
-                  if (fs.existsSync(tempWritingPath) && fs.statSync(tempWritingPath).size > 150000) {
+                  const fileSize = fs.existsSync(tempWritingPath) ? fs.statSync(tempWritingPath).size : 0;
+                  const matchesExpected = expectedLen <= 0 || fileSize >= expectedLen * 0.98;
+                  if (remoteCompleted && !remoteAborted && matchesExpected && fileSize > 800000) {
                     fs.renameSync(tempWritingPath, targetCachePath);
-                    console.log(`[Stream Pipe] Faixa em cache gravada: ${path.basename(targetCachePath)}`);
+                    console.log(`[Stream Pipe] Faixa completa em cache gravada: ${path.basename(targetCachePath)} (${(fileSize / 1024 / 1024).toFixed(2)} MB)`);
                   } else if (fs.existsSync(tempWritingPath)) {
                     fs.unlinkSync(tempWritingPath);
                   }
@@ -1352,83 +1379,195 @@ app.get('/api/music/stream-audio', async (req, res) => {
       }
     }
 
-    // 3. Fallback: Streaming Direto por Pipe do yt-dlp
+    // 3. Fallback Multi-Fonte Resiliente via Pipe Direto (YouTube -> SoundCloud -> General Search)
+    const candidates: { name: string; target: string; isSc?: boolean }[] = [];
     if (videoId) {
-      console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] Fallback yt-dlp stdout pipe iniciando para videoId: ${videoId}...`);
-      const cookiesPath = path.resolve(process.cwd(), 'cookies.txt');
-      const ytdlpArgs = [
-        '--js-runtimes', 'node:/usr/local/bin/node',
-        '-4',
-        '--no-playlist',
-        '--no-warnings',
-        '-f', 'ba/b/140/251/18',
-        '-o', '-',
-        `https://www.youtube.com/watch?v=${videoId}`
-      ];
-      if (fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 50) {
-        ytdlpArgs.unshift('--cookies', cookiesPath);
+      candidates.push({ name: 'YouTube Direct', target: `https://www.youtube.com/watch?v=${videoId}` });
+    }
+    const cleanSearchQuery = `${cleanArtist} ${cleanSong}`.trim() || title;
+    if (cleanSearchQuery) {
+      candidates.push({ name: 'SoundCloud Query', target: `scsearch8:${cleanSearchQuery}`, isSc: true });
+      if (title && title !== cleanSearchQuery) {
+        candidates.push({ name: 'SoundCloud Title', target: `scsearch8:${title}`, isSc: true });
       }
-
-      res.writeHead(200, {
-        'Content-Type': 'audio/webm',
-        'Accept-Ranges': 'bytes'
-      });
-      res.flushHeaders();
-
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-
-      const child = spawn(ytDlpPath, ytdlpArgs, {
-        env: { ...process.env, PYTHONWARNINGS: 'ignore' }
-      });
-
-      const tempWritingPath = `${targetCachePath}.pipe_${Date.now()}`;
-      const diskWriteStream = fs.createWriteStream(tempWritingPath);
-
-      let firstByteSent = false;
-      child.stdout.on('data', (chunk) => {
-        if (!firstByteSent) {
-          firstByteSent = true;
-          console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] PRIMEIRO BYTE do yt-dlp pipe enviado ao cliente! (chunk de ${chunk.length} bytes)`);
-        }
-        try { diskWriteStream.write(chunk); } catch {}
-      });
-
-      child.stdout.on('end', () => {
-        console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] ÚLTIMO BYTE do yt-dlp pipe finalizado`);
-        try { diskWriteStream.end(); } catch {}
-      });
-
-      child.on('error', (err) => {
-        console.warn(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] yt-dlp pipe erro:`, err.message);
-        try {
-          diskWriteStream.destroy();
-          if (fs.existsSync(tempWritingPath)) fs.unlinkSync(tempWritingPath);
-        } catch {}
-      });
-
-      child.stdout.pipe(res);
-
-      diskWriteStream.on('finish', () => {
-        try {
-          if (fs.existsSync(tempWritingPath) && fs.statSync(tempWritingPath).size > 150000) {
-            fs.renameSync(tempWritingPath, targetCachePath);
-            console.log(`[yt-dlp Pipe Cache] Faixa salva: ${path.basename(targetCachePath)}`);
-          } else if (fs.existsSync(tempWritingPath)) {
-            fs.unlinkSync(tempWritingPath);
-          }
-        } catch {}
-      });
-
-      diskWriteStream.on('error', () => {
-        try { if (fs.existsSync(tempWritingPath)) fs.unlinkSync(tempWritingPath); } catch {}
-      });
-
-      return;
     }
 
+    let streamEstablished = false;
+
+    for (const candidate of candidates) {
+      if (streamEstablished || res.writableEnded) break;
+      console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] Tentando pipe de áudio via ${candidate.name}: "${candidate.target}"...`);
+
+      const ytdlpArgs = candidate.isSc
+        ? [
+            '-4',
+            '--no-playlist',
+            '--no-warnings',
+            '--ignore-errors',
+            '--match-filter', 'duration > 75 & !is_live',
+            '--max-downloads', '1',
+            '-f', 'bestaudio[format_id!*=preview][url!*=preview]/bestaudio[format_id!*=preview]',
+            '-o', '-',
+            candidate.target
+          ]
+        : getYtDlpBaseArgs([
+            '--no-playlist',
+            '--no-warnings',
+            '--ignore-errors',
+            '-f', 'ba/b/140/251/18',
+            '-o', '-',
+            candidate.target
+          ]);
+
+      const success = await new Promise<boolean>((resolvePipe) => {
+        let childProcess: any = null;
+        let pipeResponded = false;
+        let streamCompleted = false;
+        let clientAborted = false;
+        let tempWritingPath: string | null = null;
+        let diskWriteStream: fs.WriteStream | null = null;
+
+        const killTimeout = setTimeout(() => {
+          if (!pipeResponded) {
+            console.warn(`[PERF BACKEND][${requestId}] Timeout no pipe ${candidate.name}`);
+            pipeResponded = true;
+            try { childProcess?.kill('SIGKILL'); } catch {}
+            resolvePipe(false);
+          }
+        }, 8000);
+
+        try {
+          childProcess = spawn(ytDlpPath, ytdlpArgs, {
+            cwd: '/tmp',
+            env: { ...process.env, PYTHONWARNINGS: 'ignore' }
+          });
+        } catch (spawnErr) {
+          clearTimeout(killTimeout);
+          resolvePipe(false);
+          return;
+        }
+
+        const onClientClose = () => {
+          if (!streamCompleted) {
+            clientAborted = true;
+            try { childProcess?.kill('SIGKILL'); } catch {}
+            try { diskWriteStream?.destroy(); } catch {}
+            try {
+              if (tempWritingPath && fs.existsSync(tempWritingPath)) {
+                fs.unlinkSync(tempWritingPath);
+              }
+            } catch {}
+          }
+        };
+        req.once('close', onClientClose);
+
+        childProcess.stdout.once('data', (firstChunk: Buffer) => {
+          if (pipeResponded || clientAborted) return;
+          pipeResponded = true;
+          clearTimeout(killTimeout);
+
+          if (!firstChunk || firstChunk.length === 0) {
+            resolvePipe(false);
+            return;
+          }
+
+          console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] PRIMEIRO BYTE do pipe (${candidate.name}) recebido! (${firstChunk.length} bytes)`);
+
+          const isMp4 = firstChunk.includes(Buffer.from('ftyp')) || candidate.isSc;
+          const isWebm = firstChunk.includes(Buffer.from('webm'));
+          const mimeType = isMp4 ? 'audio/mp4' : (isWebm ? 'audio/webm' : 'audio/mpeg');
+          const ext = isMp4 ? '.m4a' : (isWebm ? '.webm' : '.mp3');
+          const saveCachePath = path.join(CACHE_DIR, `${standardKey}${ext}`);
+
+          tempWritingPath = `${saveCachePath}.pipe_${Date.now()}`;
+          diskWriteStream = fs.createWriteStream(tempWritingPath);
+          diskWriteStream.on('error', () => {
+            try {
+              if (tempWritingPath && fs.existsSync(tempWritingPath)) {
+                fs.unlinkSync(tempWritingPath);
+              }
+            } catch {}
+          });
+          res.on('error', () => {
+            onClientClose();
+          });
+
+          res.writeHead(200, {
+            'Content-Type': mimeType,
+            'Accept-Ranges': 'bytes'
+          });
+          res.flushHeaders();
+
+          if (req.method === 'HEAD') {
+            res.end();
+            try { childProcess?.kill('SIGKILL'); } catch {}
+            resolvePipe(true);
+            return;
+          }
+
+          if (!res.destroyed && !res.writableEnded) {
+            try { res.write(firstChunk); } catch {}
+          }
+          if (diskWriteStream && !diskWriteStream.destroyed && !diskWriteStream.writableEnded) {
+            try { diskWriteStream.write(firstChunk); } catch {}
+          }
+
+          childProcess.stdout.on('data', (chunk: Buffer) => {
+            if (clientAborted || res.destroyed || res.writableEnded) return;
+            try { res.write(chunk); } catch {}
+            if (diskWriteStream && !diskWriteStream.destroyed && !diskWriteStream.writableEnded) {
+              try { diskWriteStream.write(chunk); } catch {}
+            }
+          });
+
+          childProcess.stdout.on('end', () => {
+            streamCompleted = !clientAborted;
+            req.removeListener('close', onClientClose);
+            console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] ÚLTIMO BYTE do pipe (${candidate.name}) enviado`);
+            try { if (!res.destroyed && !res.writableEnded) res.end(); } catch {}
+            try {
+              if (diskWriteStream && !diskWriteStream.destroyed && !diskWriteStream.writableEnded) {
+                diskWriteStream.end();
+              }
+            } catch {}
+          });
+
+          diskWriteStream.on('finish', () => {
+            try {
+              if (streamCompleted && tempWritingPath && fs.existsSync(tempWritingPath) && fs.statSync(tempWritingPath).size > 800000) {
+                fs.renameSync(tempWritingPath, saveCachePath);
+                console.log(`[Stream Pipe Cache] Faixa completa salva em cache: ${path.basename(saveCachePath)}`);
+              } else if (tempWritingPath && fs.existsSync(tempWritingPath)) {
+                fs.unlinkSync(tempWritingPath);
+              }
+            } catch {}
+          });
+
+          resolvePipe(true);
+        });
+
+        childProcess.on('error', () => {
+          if (!pipeResponded) {
+            pipeResponded = true;
+            clearTimeout(killTimeout);
+            resolvePipe(false);
+          }
+        });
+
+        childProcess.on('close', () => {
+          if (!pipeResponded) {
+            pipeResponded = true;
+            clearTimeout(killTimeout);
+            resolvePipe(false);
+          }
+        });
+      });
+
+      if (success) {
+        streamEstablished = true;
+        return;
+      }
+    }
     console.log(`[PERF BACKEND][${requestId}][+${Date.now() - reqStart}ms] FALHA TOTAL: Nenhum stream pôde ser obtido`);
     res.status(503).json({ error: 'Fluxo temporariamente indisponível' });
   } catch (err: any) {
@@ -2676,14 +2815,39 @@ app.post('/api/user/sync', (req, res) => {
 
 // Inicia servidor com Vite Dev Middlewares
 async function start() {
+  ensurePoTokenProvider().catch(() => {});
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true'
+        hmr: false,
+        ws: false
       },
       appType: 'spa'
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (result?.code) {
+          const patched = result.code
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR disabled: skip WebSocket connection */'
+            )
+            .replace(
+              'else throw new SendBeforeConnectError("send was called before connect");',
+              'else return;'
+            )
+            .replace(
+              'else throw new SendBeforeConnectError("invoke was called before connect");',
+              'else return undefined;'
+            );
+          res.setHeader('Content-Type', 'application/javascript');
+          return res.send(patched);
+        }
+      } catch {}
+      next();
     });
     app.use(vite.middlewares);
   } else {

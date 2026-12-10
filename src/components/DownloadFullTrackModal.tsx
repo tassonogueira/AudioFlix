@@ -10,10 +10,18 @@ import {
   FileCheck,
   ShieldCheck,
   Folder,
-  ArrowRight
+  ArrowRight,
+  Link2,
+  Check
 } from 'lucide-react';
 import { usePlaylistContext } from '../context/PlaylistContext.tsx';
 import { useDownloadManager } from '../context/DownloadManagerContext.tsx';
+import {
+  resolveYouTubeVideoId,
+  getYouTubeWatchUrl,
+  copyTextToClipboard,
+  isValidYouTubeId
+} from '../utils/youtubeIframe.ts';
 
 export interface DownloadTrackInfo {
   title: string;
@@ -38,12 +46,49 @@ export default function DownloadFullTrackModal({
 }: DownloadFullTrackModalProps) {
   if (!track) return null;
 
-  const { addDownloadRecord } = usePlaylistContext();
+  const { addDownloadRecord, showToast } = usePlaylistContext();
   const { startSingleTrackDownload, customFolderName, selectCustomFolder, saveFileToDestination } = useDownloadManager();
   const [downloadingFormat, setDownloadingFormat] = useState<string | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [progressMsg, setProgressMsg] = useState('');
+  const [resolvedYtId, setResolvedYtId] = useState<string | null>(
+    isValidYouTubeId(track.youtubeId) ? track.youtubeId.trim() : null
+  );
+  const [isCopyingLink, setIsCopyingLink] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const handleCopyYouTubeLink = async () => {
+    if (isCopyingLink) return;
+    setIsCopyingLink(true);
+    setDownloadError(null);
+    try {
+      let videoId = resolvedYtId;
+      if (!videoId) {
+        videoId = await resolveYouTubeVideoId({
+          title: track.title,
+          artist: track.artist,
+          youtubeId: track.youtubeId
+        });
+        if (videoId) setResolvedYtId(videoId);
+      }
+      if (!videoId) {
+        setDownloadError('Não foi possível encontrar o link do YouTube para esta música.');
+        return;
+      }
+      const url = getYouTubeWatchUrl(videoId);
+      const ok = await copyTextToClipboard(url);
+      if (ok) {
+        setCopiedLink(true);
+        showToast('Link do YouTube copiado!');
+        setTimeout(() => setCopiedLink(false), 2500);
+      } else {
+        setDownloadError(`Copie manualmente: ${url}`);
+      }
+    } finally {
+      setIsCopyingLink(false);
+    }
+  };
 
   const cleanFileName = `${track.artist} - ${track.title}.mp3`
     .replace(/[\\/:*?"<>|]/g, '')
@@ -67,7 +112,10 @@ export default function DownloadFullTrackModal({
       const response = await fetch(downloadEndpoint);
       if (!response.ok) {
         const errJson = await response.json().catch(() => null);
-        throw new Error(errJson?.error || 'Falha ao processar download do servidor.');
+        if (errJson?.youtubeId && isValidYouTubeId(errJson.youtubeId)) {
+          setResolvedYtId(errJson.youtubeId.trim());
+        }
+        throw new Error(errJson?.error || 'Download direto indisponível para esta faixa. Use "Copiar link do YouTube".');
       }
 
       const blob = await response.blob();
@@ -107,7 +155,7 @@ export default function DownloadFullTrackModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-[95] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-md w-full p-4.5 sm:p-6 shadow-2xl relative space-y-4 sm:space-y-5 max-h-[92dvh] overflow-y-auto">
         
         {/* Fechar */}
@@ -216,6 +264,45 @@ export default function DownloadFullTrackModal({
               </div>
             </div>
             <ArrowRight className="w-4 h-4 text-emerald-200 shrink-0 ml-2" />
+          </button>
+
+          {/* Copiar Link Oficial do YouTube (1 clique) */}
+          <button
+            type="button"
+            onClick={handleCopyYouTubeLink}
+            disabled={isCopyingLink}
+            className={`w-full p-3.5 rounded-2xl text-xs font-semibold transition border flex items-center justify-between cursor-pointer disabled:opacity-60 ${
+              copiedLink
+                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200'
+                : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 hover:border-emerald-500/40 text-slate-100'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-center shrink-0">
+                {isCopyingLink ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                ) : copiedLink ? (
+                  <Check className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <Link2 className="w-4 h-4 text-emerald-400" />
+                )}
+              </div>
+              <div className="text-left min-w-0">
+                <span className="block font-semibold">
+                  {copiedLink ? 'Link do YouTube copiado!' : 'Copiar link do YouTube'}
+                </span>
+                <span className="block text-[11px] text-slate-400 truncate">
+                  {resolvedYtId
+                    ? getYouTubeWatchUrl(resolvedYtId)
+                    : 'Copia o endereço oficial para usar onde preferir'}
+                </span>
+              </div>
+            </div>
+            {copiedLink ? (
+              <Check className="w-4 h-4 text-emerald-400 shrink-0 ml-2" />
+            ) : (
+              <Link2 className="w-4 h-4 text-slate-400 shrink-0 ml-2" />
+            )}
           </button>
 
           {/* Opção 2: Download Direto no Navegador */}

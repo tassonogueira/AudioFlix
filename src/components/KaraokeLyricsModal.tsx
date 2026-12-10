@@ -136,7 +136,7 @@ export default function KaraokeLyricsModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-2xl flex flex-col justify-between overflow-hidden animate-in fade-in duration-200 select-none">
+    <div className="fixed inset-0 z-[95] bg-slate-950/95 backdrop-blur-2xl flex flex-col justify-between overflow-hidden animate-in fade-in duration-200 select-none">
       {/* Luz ambiente de fundo sincronizada com a capa */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -232,7 +232,7 @@ export default function KaraokeLyricsModal({
               <p className="text-xs text-slate-400">Consultando base internacional e nacional de karaokê</p>
             </div>
           </div>
-        ) : errorMsg || !lyricsData || (!lyricsData.lines.length && !lyricsData.plainLyrics) ? (
+        ) : errorMsg || !lyricsData || (!lyricsData.lines?.length && !lyricsData.plainLyrics) ? (
           <div className="h-full min-h-[350px] flex flex-col items-center justify-center gap-4 text-center max-w-md mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-500 shadow-inner">
               <Music className="w-8 h-8" />

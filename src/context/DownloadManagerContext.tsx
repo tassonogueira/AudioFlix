@@ -175,7 +175,17 @@ export function DownloadManagerProvider({
 
           const response = await fetch(endpoint);
           if (!response.ok) {
-            throw new Error(`Erro do servidor (${response.status}) ao buscar MP3`);
+            const errJson = await response.json().catch(() => null);
+            const serverMsg =
+              errJson?.error ||
+              errJson?.details ||
+              `Download direto indisponível (${response.status}). Use "Copiar link".`;
+            if (errJson?.youtubeId) {
+              updateTask({ youtubeId: errJson.youtubeId });
+            }
+            const handledErr: any = new Error(serverMsg);
+            handledErr.expected = response.status === 422 || errJson?.code === 'DOWNLOAD_UNAVAILABLE';
+            throw handledErr;
           }
 
           const contentLength = response.headers.get('content-length');
@@ -301,13 +311,21 @@ export function DownloadManagerProvider({
           }
         }
       } catch (err: any) {
-        console.error('Erro na tarefa de download:', err);
+        if (err?.expected) {
+          console.warn('Download direto indisponível para a tarefa:', err.message);
+        } else {
+          console.error('Erro na tarefa de download:', err);
+        }
         updateTask({
           status: 'error',
           errorMsg: err.message || 'Erro inesperado durante o download'
         });
         if (showToast) {
-          showToast(`Falha no download de ${task.title}. Você pode tentar novamente na fila.`);
+          showToast(
+            err?.expected
+              ? `"${task.title}" indisponível para download direto. Use "Copiar link" na fila.`
+              : `Falha no download de ${task.title}. Você pode tentar novamente na fila.`
+          );
         }
       }
     },

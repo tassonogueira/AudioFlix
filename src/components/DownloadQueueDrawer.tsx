@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Download,
   Folder,
@@ -12,9 +12,16 @@ import {
   Archive,
   FileAudio,
   Sparkles,
-  ExternalLink
+  ExternalLink,
+  Link2,
+  Check
 } from 'lucide-react';
 import { useDownloadManager, BackgroundDownloadTask } from '../context/DownloadManagerContext.tsx';
+import {
+  resolveYouTubeVideoId,
+  getYouTubeWatchUrl,
+  copyTextToClipboard
+} from '../utils/youtubeIframe.ts';
 
 export default function DownloadQueueDrawer() {
   const {
@@ -29,6 +36,31 @@ export default function DownloadQueueDrawer() {
     clearCompleted
   } = useDownloadManager();
 
+  const [copyingTaskId, setCopyingTaskId] = useState<string | null>(null);
+  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
+
+  const handleCopyTaskLink = async (task: BackgroundDownloadTask) => {
+    if (copyingTaskId === task.id) return;
+    setCopyingTaskId(task.id);
+    try {
+      const videoId = await resolveYouTubeVideoId({
+        title: task.title,
+        artist: task.artist,
+        youtubeId: task.youtubeId
+      });
+      if (!videoId) return;
+      const ok = await copyTextToClipboard(getYouTubeWatchUrl(videoId));
+      if (ok) {
+        setCopiedTaskId(task.id);
+        setTimeout(() => {
+          setCopiedTaskId((curr) => (curr === task.id ? null : curr));
+        }, 2200);
+      }
+    } finally {
+      setCopyingTaskId(null);
+    }
+  };
+
   if (!isDrawerOpen) return null;
 
   const inProgressCount = activeDownloads.filter(
@@ -36,7 +68,7 @@ export default function DownloadQueueDrawer() {
   ).length;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-[95] flex justify-end bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="w-full max-w-md bg-slate-900 border-l border-slate-800 h-full flex flex-col shadow-2xl animate-in slide-in-from-right duration-300">
         
         {/* Header do Drawer */}
@@ -227,7 +259,7 @@ export default function DownloadQueueDrawer() {
 
                       {/* Botões de Ação para a Tarefa */}
                       {isError && (
-                        <div className="pt-2 flex items-center gap-2">
+                        <div className="pt-2 flex flex-wrap items-center gap-2">
                           <button
                             onClick={() => retryDownload(task.id)}
                             className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
@@ -235,6 +267,24 @@ export default function DownloadQueueDrawer() {
                             <RotateCcw className="w-3 h-3" />
                             <span>Retomar Download</span>
                           </button>
+                          {task.type === 'single_mp3' && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyTaskLink(task)}
+                              disabled={copyingTaskId === task.id}
+                              className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-60"
+                              title="Copiar link oficial do YouTube desta música"
+                            >
+                              {copyingTaskId === task.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : copiedTaskId === task.id ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Link2 className="w-3 h-3" />
+                              )}
+                              <span>{copiedTaskId === task.id ? 'Copiado!' : 'Copiar link'}</span>
+                            </button>
+                          )}
                         </div>
                       )}
 

@@ -5,7 +5,9 @@ import {
   Flame,
   ArrowRight,
   X,
-  Sparkles
+  Sparkles,
+  Cloud,
+  HardDrive
 } from 'lucide-react';
 
 interface InitialHubSelectorProps {
@@ -14,6 +16,7 @@ interface InitialHubSelectorProps {
   onSelectPlaylists?: () => void;
   onSelectDownloads?: () => void;
   onSelectCharts?: () => void;
+  onSelectDrive?: (tab?: 'drive' | 'offline') => void;
   onLoadSamples?: () => void;
   onPlayLocalFiles?: (files: File[]) => void;
 }
@@ -36,7 +39,9 @@ const QUICK_SEARCH_CHIPS = [
 
 export default function InitialHubSelector({
   onSelectSearch,
-  onSelectCharts
+  onSelectCharts,
+  onSelectPlaylists,
+  onSelectDrive
 }: InitialHubSelectorProps) {
   const [queryInput, setQueryInput] = useState('');
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -203,6 +208,40 @@ export default function InitialHubSelector({
           </div>
         </div>
 
+      </div>
+
+      {/* Atalhos compactos: Google Drive e Biblioteca Offline */}
+      <div className="flex flex-wrap items-center justify-center gap-2 max-w-2xl w-full mx-auto pt-0.5">
+        {onSelectDrive && (
+          <button
+            type="button"
+            onClick={() => onSelectDrive('drive')}
+            className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-sky-500/35 hover:border-sky-400 text-sky-300 text-xs font-bold flex items-center gap-2 transition cursor-pointer shadow-sm"
+          >
+            <Cloud className="w-4 h-4" />
+            <span>Tocar do Google Drive</span>
+          </button>
+        )}
+        {onSelectDrive && (
+          <button
+            type="button"
+            onClick={() => onSelectDrive('offline')}
+            className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-emerald-500/35 hover:border-emerald-400 text-emerald-300 text-xs font-bold flex items-center gap-2 transition cursor-pointer shadow-sm"
+          >
+            <HardDrive className="w-4 h-4" />
+            <span>Músicas Offline</span>
+          </button>
+        )}
+        {onSelectPlaylists && (
+          <button
+            type="button"
+            onClick={onSelectPlaylists}
+            className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 hover:border-slate-500 text-slate-200 text-xs font-semibold flex items-center gap-2 transition cursor-pointer shadow-sm"
+          >
+            <span>Minhas Playlists</span>
+            <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+          </button>
+        )}
       </div>
 
     </div>

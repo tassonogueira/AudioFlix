@@ -69,6 +69,8 @@ import FloatingDownloadBadge from './components/FloatingDownloadBadge.tsx';
 import DownloadQueueDrawer from './components/DownloadQueueDrawer.tsx';
 import ScrollToTopButton from './components/ScrollToTopButton.tsx';
 import TermsAndLoginModal from './components/TermsAndLoginModal.tsx';
+import GoogleDriveMusicView from './components/GoogleDriveMusicView.tsx';
+import PWAInstallButton from './components/PWAInstallButton.tsx';
 import { DownloadManagerProvider, useDownloadManager } from './context/DownloadManagerContext.tsx';
 import { PlaylistProvider, usePlaylistContext } from './context/PlaylistContext.tsx';
 import { detectAudioFormat, AudioDetectionResult } from './utils/audioDetector.ts';
@@ -152,8 +154,9 @@ function AudioFlixMain() {
   // Estado do Menu do Header
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
 
-  // Modo Principal da Aplicação: 'hub' | 'downloader' | 'charts' | 'playlists' | 'downloads' | 'local_workflow'
-  const [appMode, setAppMode] = useState<'hub' | 'downloader' | 'charts' | 'playlists' | 'downloads' | 'local_workflow'>('hub');
+  // Modo Principal da Aplicação: 'hub' | 'downloader' | 'charts' | 'playlists' | 'drive' | 'downloads' | 'local_workflow'
+  const [appMode, setAppMode] = useState<'hub' | 'downloader' | 'charts' | 'playlists' | 'drive' | 'downloads' | 'local_workflow'>('hub');
+  const [driveInitialTab, setDriveInitialTab] = useState<'drive' | 'offline'>('drive');
   const [initialSearchQuery, setInitialSearchQuery] = useState<string>('');
 
   // Controle de rolagem para ocultar o Header ao rolar
@@ -202,6 +205,9 @@ function AudioFlixMain() {
   // Validação rápida para garantir que músicas locais na lista de reprodução estão realmente disponíveis neste aparelho
   const sanitizePlayableTracks = useCallback((tracks: PlayerTrack[]): PlayerTrack[] => {
     return tracks.filter((t) => {
+      if (t.offlineId || t.driveFileId || String(t.id || '').startsWith('offline_') || String(t.id || '').startsWith('gdrive_')) {
+        return true;
+      }
       const isDevice = Boolean(
         t.isDeviceAudio ||
         String(t.id || '').startsWith('device_') ||
@@ -453,7 +459,8 @@ function AudioFlixMain() {
       return f.type.startsWith('audio/') ||
         ext.endsWith('.mp3') || ext.endsWith('.m4a') || ext.endsWith('.wav') ||
         ext.endsWith('.flac') || ext.endsWith('.aac') || ext.endsWith('.ogg') ||
-        ext.endsWith('.opus') || ext.endsWith('.wma');
+        ext.endsWith('.opus') || ext.endsWith('.wma') || ext.endsWith('.webm') ||
+        ext.endsWith('.mp4') || ext.endsWith('.3gp');
     });
 
     if (audioFiles.length === 0) {
@@ -1074,6 +1081,8 @@ function AudioFlixMain() {
               </button>
             )}
 
+            <PWAInstallButton variant="compact" />
+
             {/* Botão de Conta / Sincronização em Nuvem (Google Auth) */}
             {user ? (
               <button
@@ -1251,6 +1260,26 @@ function AudioFlixMain() {
                   )}
                 </button>
 
+                <button
+                  onClick={() => {
+                    setDriveInitialTab('drive');
+                    setAppMode('drive');
+                    setIsMenuOpen(false);
+                  }}
+                  className={`w-full px-3 py-2 rounded-xl text-left text-xs font-bold transition flex items-center justify-between cursor-pointer ${
+                    appMode === 'drive'
+                      ? 'bg-sky-600 text-white shadow-md'
+                      : 'text-slate-200 hover:bg-slate-900 bg-slate-900/70 border border-slate-800 hover:border-sky-500/40'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Cloud className="w-4 h-4 text-sky-400 shrink-0" />
+                    <span className="truncate">Google Drive & Offline</span>
+                  </div>
+                </button>
+
+                <PWAInstallButton variant="menu" />
+
                 {/* Opção Lista de Reprodução / Fila no Menu Hambúrguer */}
                 <button
                   onClick={() => {
@@ -1341,21 +1370,6 @@ function AudioFlixMain() {
                   )}
                 </button>
               </div>
-
-              {/* Input Invisível para Tocar Arquivos do Dispositivo / Pendrive */}
-              <input
-                type="file"
-                ref={deviceAudioInputRef}
-                onChange={(e) => {
-                  if (e.target.files && e.target.files.length > 0) {
-                    handlePlayDeviceAudioFiles(Array.from(e.target.files));
-                    e.target.value = '';
-                  }
-                }}
-                multiple
-                accept="audio/*,.mp3,.m4a,.flac,.wav,.aac,.ogg,.opus,.wma"
-                className="hidden"
-              />
             </div>
 
             {/* Rodapé do Menu Compacto */}
@@ -1367,6 +1381,21 @@ function AudioFlixMain() {
           </div>
         </div>
       )}
+
+      {/* Input Invisível sempre montado para Tocar Arquivos do Dispositivo / Pendrive */}
+      <input
+        type="file"
+        ref={deviceAudioInputRef}
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handlePlayDeviceAudioFiles(Array.from(e.target.files));
+            e.target.value = '';
+          }
+        }}
+        multiple
+        accept="audio/*,.mp3,.m4a,.flac,.wav,.aac,.ogg,.opus,.wma,.webm,.mp4,.3gp"
+        className="hidden"
+      />
 
       {/* TOAST FLUTUANTE DE SUCESSO DO ZIP */}
       {zipSuccessToast && (
@@ -1470,6 +1499,10 @@ function AudioFlixMain() {
             onSelectPlaylists={() => setAppMode('playlists')}
             onSelectDownloads={() => setAppMode('downloads')}
             onSelectCharts={() => setAppMode('charts')}
+            onSelectDrive={(tab) => {
+              setDriveInitialTab(tab || 'drive');
+              setAppMode('drive');
+            }}
             onLoadSamples={handleLoadSamples}
             onPlayLocalFiles={handlePlayDeviceAudioFiles}
           />
@@ -1493,6 +1526,12 @@ function AudioFlixMain() {
               isPlayingFullTrack={isPlayerPlaying}
             />
           </div>
+        ) : appMode === 'drive' ? (
+          <GoogleDriveMusicView
+            onPlayTrack={handlePlayTrackRequest}
+            activeTrackId={activePlayerTrack?.id}
+            initialTab={driveInitialTab}
+          />
         ) : appMode === 'downloads' ? (
           <DownloadsHistoryView
             onPlayTrack={handlePlayTrackRequest}
@@ -1501,8 +1540,14 @@ function AudioFlixMain() {
         ) : appMode === 'playlists' ? (
           <PlaylistsManagerView
             onPlayTrack={(track, list) => {
-              // Análise rápida: se for faixa local, verifica se está disponível neste dispositivo
-              const isDevice = Boolean(
+              const isOfflineOrDrive = Boolean(
+                track.offlineId ||
+                track.driveFileId ||
+                String(track.id || '').startsWith('offline_') ||
+                String(track.id || '').startsWith('gdrive_')
+              );
+              // Análise rápida: se for faixa local temporária (não salva no IndexedDB), verifica previewUrl
+              const isDevice = !isOfflineOrDrive && Boolean(
                 track.isDeviceAudio ||
                 String(track.id || '').startsWith('device_') ||
                 track.artist === 'Dispositivo / Pendrive' ||
@@ -1522,10 +1567,18 @@ function AudioFlixMain() {
                 durationSeconds: track.durationSeconds,
                 youtubeId: track.youtubeId,
                 previewUrl: track.previewUrl,
-                isDeviceAudio: track.isDeviceAudio
+                isDeviceAudio: track.isDeviceAudio,
+                offlineId: track.offlineId,
+                driveFileId: track.driveFileId,
+                isOfflineSaved: track.isOfflineSaved,
+                source: track.source
               }, list ? sanitizePlayableTracks(list) : undefined);
             }}
             onExploreSongs={() => setAppMode('downloader')}
+            onOpenDrive={() => {
+              setDriveInitialTab('drive');
+              setAppMode('drive');
+            }}
           />
         ) : (
           <>

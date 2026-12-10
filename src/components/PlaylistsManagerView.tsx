@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Heart,
   ListPlus,
@@ -15,19 +15,29 @@ import {
   ArrowRight,
   Disc,
   Loader2,
-  Sparkles
+  Sparkles,
+  Upload,
+  Cloud,
+  CheckCircle2
 } from 'lucide-react';
 import { usePlaylistContext, Playlist, PlaylistTrack } from '../context/PlaylistContext.tsx';
+import {
+  saveOfflineAudioTrack,
+  getOfflineAudioBlob,
+  parseAudioFilename
+} from '../utils/offlineAudioDb.ts';
 import JSZip from 'jszip';
 
 interface PlaylistsManagerViewProps {
   onPlayTrack: (track: any, playlist?: any[]) => void;
   onExploreSongs: () => void;
+  onOpenDrive?: () => void;
 }
 
 export default function PlaylistsManagerView({
   onPlayTrack,
-  onExploreSongs
+  onExploreSongs,
+  onOpenDrive
 }: PlaylistsManagerViewProps) {
   const {
     favorites,
@@ -36,9 +46,13 @@ export default function PlaylistsManagerView({
     createPlaylist,
     deletePlaylist,
     renamePlaylist,
+    addTrackToPlaylist,
     removeTrackFromPlaylist,
     showToast
   } = usePlaylistContext();
+
+  const offlineImportRef = useRef<HTMLInputElement | null>(null);
+  const [isImportingOffline, setIsImportingOffline] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'favorites' | 'playlists'>('favorites');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(
@@ -108,8 +122,14 @@ export default function PlaylistsManagerView({
         try {
           let audioBlob: Blob | null = null;
 
+          // Se estiver salva no armazenamento offline (IndexedDB), lê direto sem internet
+          const offlineKey = track.offlineId || (String(track.id).startsWith('offline_') || String(track.id).startsWith('gdrive_') ? String(track.id) : '');
+          if (offlineKey) {
+            audioBlob = await getOfflineAudioBlob(offlineKey);
+          }
+
           // Se for áudio local do dispositivo (blob: / data:) usa o blob em memória
-          if (track.previewUrl && (track.previewUrl.startsWith('blob:') || track.previewUrl.startsWith('data:'))) {
+          if (!audioBlob && track.previewUrl && (track.previewUrl.startsWith('blob:') || track.previewUrl.startsWith('data:'))) {
             const resp = await fetch(track.previewUrl);
             if (resp.ok) {
               audioBlob = await resp.blob();
@@ -186,7 +206,7 @@ export default function PlaylistsManagerView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <button
             onClick={() => setIsCreatingModal(true)}
             className="flex-1 sm:flex-initial px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 cursor-pointer"
@@ -194,6 +214,16 @@ export default function PlaylistsManagerView({
             <FolderPlus className="w-4 h-4" />
             <span>Criar Playlist</span>
           </button>
+
+          {onOpenDrive && (
+            <button
+              onClick={onOpenDrive}
+              className="px-3.5 py-2.5 bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 font-semibold text-xs rounded-xl border border-sky-500/40 transition flex items-center gap-1.5 cursor-pointer"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>Google Drive</span>
+            </button>
+          )}
 
           <button
             onClick={onExploreSongs}
@@ -204,6 +234,60 @@ export default function PlaylistsManagerView({
           </button>
         </div>
       </div>
+
+      {/* Input oculto para importar MP3s direto para a playlist selecionada (salvos offline no IndexedDB) */}
+      <input
+        ref={offlineImportRef}
+        type="file"
+        multiple
+        accept="audio/*,.mp3,.m4a,.flac,.wav,.aac,.ogg,.opus,.wma,.webm,.3gp"
+        className="hidden"
+        onChange={async (e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          if (files.length === 0 || !selectedPlaylist) return;
+          setIsImportingOffline(true);
+          let count = 0;
+          try {
+            for (const file of files) {
+              const parsed = parseAudioFilename(file.name);
+              const id = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+              await saveOfflineAudioTrack(
+                {
+                  id,
+                  title: parsed.title,
+                  artist: parsed.artist,
+                  album: selectedPlaylist.name,
+                  mimeType: file.type || 'audio/mpeg',
+                  source: 'local',
+                  fileName: file.name
+                },
+                file
+              );
+              addTrackToPlaylist(selectedPlaylist.id, {
+                id,
+                title: parsed.title,
+                artist: parsed.artist,
+                album: selectedPlaylist.name,
+                offlineId: id,
+                isOfflineSaved: true,
+                isDeviceAudio: true,
+                source: 'local'
+              });
+              count++;
+            }
+            showToast(
+              count === 1
+                ? `1 música salva offline em "${selectedPlaylist.name}"!`
+                : `${count} músicas salvas offline em "${selectedPlaylist.name}"!`
+            );
+          } catch (err: any) {
+            showToast(err?.message || 'Erro ao importar músicas offline.');
+          } finally {
+            setIsImportingOffline(false);
+          }
+        }}
+      />
 
       {/* Tabs */}
       <div className="flex items-center gap-3 border-b border-slate-800 pb-3">
@@ -522,7 +606,22 @@ export default function PlaylistsManagerView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => offlineImportRef.current?.click()}
+                      disabled={isImportingOffline}
+                      className="px-3 py-2 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold text-xs rounded-xl border border-emerald-500/40 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      title="Importar arquivos MP3/áudio do aparelho para tocar offline nesta playlist"
+                    >
+                      {isImportingOffline ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>Importar MP3 Offline</span>
+                    </button>
+
                     {selectedPlaylist.tracks.length > 0 && (
                       <>
                         <button
@@ -625,7 +724,17 @@ export default function PlaylistsManagerView({
                               <span className="text-[11px] text-slate-400 block truncate">
                                 {track.artist}
                               </span>
-                              {Boolean(
+                              {track.isOfflineSaved || track.offlineId || String(track.id).startsWith('offline_') ? (
+                                <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 font-semibold">
+                                  <CheckCircle2 className="w-2.5 h-2.5" />
+                                  Offline
+                                </span>
+                              ) : track.driveFileId || String(track.id).startsWith('gdrive_') ? (
+                                <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-sky-950/80 text-sky-300 border border-sky-700/60 font-semibold">
+                                  <Cloud className="w-2.5 h-2.5" />
+                                  Google Drive
+                                </span>
+                              ) : Boolean(
                                 (track.isDeviceAudio || String(track.id).startsWith('device_') || track.artist === 'Dispositivo / Pendrive') &&
                                 (!track.previewUrl || (!track.previewUrl.startsWith('blob:') && !track.previewUrl.startsWith('data:')))
                               ) && (

@@ -7,6 +7,7 @@ import {
   onAuthStateChanged,
   auth
 } from '../services/firebase.ts';
+import { hasOfflineAudio } from '../utils/offlineAudioDb.ts';
 
 export interface PlaylistTrack {
   id: string | number;
@@ -19,6 +20,10 @@ export interface PlaylistTrack {
   previewUrl?: string;
   addedAt?: number;
   isDeviceAudio?: boolean;
+  offlineId?: string;
+  driveFileId?: string;
+  isOfflineSaved?: boolean;
+  source?: 'youtube' | 'local' | 'gdrive';
 }
 
 export interface DownloadHistoryItem {
@@ -348,34 +353,53 @@ export function PlaylistProvider({ children }: { children: React.ReactNode }) {
   }, [queue]);
 
   // Análise Rápida de Disponibilidade de Músicas Locais neste Aparelho:
-  // Garante que músicas de pendrive/dispositivo só permaneçam na lista se os arquivos realmente estiverem disponíveis neste dispositivo.
+  // Mantém faixas salvas no IndexedDB (offline_) e do Google Drive (gdrive_),
+  // removendo apenas blob URLs temporários expirados de sessões anteriores.
   useEffect(() => {
     let isCancelled = false;
 
     const sanitizeQueueLocalTracks = async () => {
-      const deviceTracks = queue.filter(
+      const candidateTracks = queue.filter(
         (t) =>
           t.isDeviceAudio ||
+          t.offlineId ||
+          t.driveFileId ||
           String(t.id).startsWith('device_') ||
+          String(t.id).startsWith('offline_') ||
+          String(t.id).startsWith('gdrive_') ||
           t.artist === 'Dispositivo / Pendrive' ||
           (t.previewUrl && t.previewUrl.startsWith('blob:'))
       );
 
-      if (deviceTracks.length === 0) return;
+      if (candidateTracks.length === 0) return;
 
       const unavailableIds = new Set<string>();
 
       await Promise.all(
-        deviceTracks.map(async (track) => {
+        candidateTracks.map(async (track) => {
+          const strId = String(track.id);
+          // Faixas do Google Drive continuam disponíveis mediante sessão Drive ou cache offline
+          if (track.driveFileId || strId.startsWith('gdrive_')) {
+            return;
+          }
+          // Faixas salvas no IndexedDB permanecem disponíveis offline entre sessões
+          if (track.offlineId || strId.startsWith('offline_')) {
+            const existsOffline = await hasOfflineAudio(track.offlineId || strId);
+            if (!existsOffline) {
+              unavailableIds.add(strId);
+            }
+            return;
+          }
+
           if (!track.previewUrl || !track.previewUrl.startsWith('blob:')) {
-            unavailableIds.add(String(track.id));
+            unavailableIds.add(strId);
             return;
           }
           try {
             const res = await fetch(track.previewUrl, { method: 'HEAD' });
-            if (!res.ok) unavailableIds.add(String(track.id));
+            if (!res.ok) unavailableIds.add(strId);
           } catch {
-            unavailableIds.add(String(track.id));
+            unavailableIds.add(strId);
           }
         })
       );
@@ -383,7 +407,7 @@ export function PlaylistProvider({ children }: { children: React.ReactNode }) {
       if (!isCancelled && unavailableIds.size > 0) {
         setQueue((prev) => prev.filter((t) => !unavailableIds.has(String(t.id))));
         showToast(
-          `ℹ️ ${unavailableIds.size} faixa(s) local(is) de outro dispositivo foram removidas da fila.`
+          `ℹ️ ${unavailableIds.size} faixa(s) local(is) temporária(s) foram removidas da fila.`
         );
       }
     };

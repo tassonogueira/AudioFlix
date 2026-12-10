@@ -16,6 +16,7 @@ import {
   X,
   Music,
   CheckCircle2,
+  AlertTriangle,
   Sparkles,
   Loader2,
   Heart,
@@ -25,12 +26,27 @@ import {
   ShieldCheck,
   Disc3,
   Info,
-  Mic2
+  Mic2,
+  Link2,
+  Check,
+  Video,
+  VideoOff
 } from 'lucide-react';
 import DownloadFullTrackModal, { DownloadTrackInfo } from './DownloadFullTrackModal.tsx';
 import TrackArtistInfoModal from './TrackArtistInfoModal.tsx';
 import KaraokeLyricsModal from './KaraokeLyricsModal.tsx';
 import { usePlaylistContext } from '../context/PlaylistContext.tsx';
+import {
+  loadYouTubeIframeAPI,
+  resolveYouTubeVideoId,
+  getYouTubeWatchUrl,
+  copyTextToClipboard,
+  isValidYouTubeId,
+  YTPlayerInstance
+} from '../utils/youtubeIframe.ts';
+import { getOfflineAudioUrl } from '../utils/offlineAudioDb.ts';
+import { getDriveAccessToken } from '../services/firebase.ts';
+import { getOrFetchDriveAudioUrl, DriveAuthExpiredError } from '../services/googleDrive.ts';
 
 export interface PlayerTrack {
   id: string | number;
@@ -42,6 +58,10 @@ export interface PlayerTrack {
   youtubeId?: string;
   previewUrl?: string;
   isDeviceAudio?: boolean;
+  offlineId?: string;
+  driveFileId?: string;
+  isOfflineSaved?: boolean;
+  source?: 'youtube' | 'local' | 'gdrive';
 }
 
 interface AudioFlixPlayerProps {
@@ -100,25 +120,24 @@ export default function AudioFlixPlayer({
   // 'floating_fab' = Estado A: Botão Flutuante (Modo Discreto)
   const [playerMode, setPlayerMode] = useState<'footer' | 'expanded' | 'floating_fab'>('footer');
 
-  const getStreamUrl = (track: PlayerTrack) => {
-    // 1. Áudio local do dispositivo / pendrive (armazenado em memória com blob: ou data:)
-    const isDevice = !!(
-      track.isDeviceAudio ||
-      String(track.id || '').startsWith('device_') ||
-      track.artist === 'Dispositivo / Pendrive' ||
-      (track.previewUrl && (track.previewUrl.startsWith('blob:') || track.previewUrl.startsWith('data:')))
+  const isTrackDeviceAudio = useCallback((track: PlayerTrack | null | undefined): boolean => {
+    return Boolean(
+      track && (
+        track.isDeviceAudio ||
+        track.offlineId ||
+        track.driveFileId ||
+        track.source === 'local' ||
+        track.source === 'gdrive' ||
+        String(track.id || '').startsWith('device_') ||
+        String(track.id || '').startsWith('offline_') ||
+        String(track.id || '').startsWith('gdrive_') ||
+        track.artist === 'Dispositivo / Pendrive' ||
+        (track.previewUrl && (track.previewUrl.startsWith('blob:') || track.previewUrl.startsWith('data:')))
+      )
     );
+  }, []);
 
-    if (isDevice) {
-      return track.previewUrl || '';
-    }
-
-    // 2. Músicas do YouTube / catálogo oficial: streaming de áudio completo em alta fidelidade (sem cortes de 30s)
-    const ytId = track.youtubeId || (typeof track.id === 'string' && track.id.length === 11 ? track.id : '');
-    return `/api/music/stream-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist)}&youtubeId=${encodeURIComponent(ytId)}`;
-  };
-
-  // Faixa ativa exibida e motor duplo de áudio para transição suave sem interrupção (Crossfade A/B Deck)
+  // Faixa ativa exibida e motor duplo de áudio nativo (para arquivos locais do dispositivo/pendrive)
   const [displayedTrack, setDisplayedTrack] = useState<PlayerTrack>(currentTrack);
   const [outgoingTrackTitle, setOutgoingTrackTitle] = useState<string>('');
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
@@ -126,13 +145,51 @@ export default function AudioFlixPlayer({
   const crossfadeTimerRef = useRef<any>(null);
   const transitionTimeoutRef = useRef<any>(null);
   const [showKaraokeModal, setShowKaraokeModal] = useState<boolean>(false);
+  const [showVideoPreview, setShowVideoPreview] = useState<boolean>(false);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [isCopyingLink, setIsCopyingLink] = useState<boolean>(false);
+  const [showDesktopModeTip, setShowDesktopModeTip] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      if (localStorage.getItem('audioflix_desktop_tip_dismissed') === 'true') return false;
+      const isStandalone =
+        window.matchMedia?.('(display-mode: standalone)').matches ||
+        Boolean((window.navigator as { standalone?: boolean }).standalone);
+      if (isStandalone) return false;
+      const ua = navigator.userAgent || '';
+      const isMobileUa = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+      const isNarrowTouch =
+        window.innerWidth < 768 && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+      return isMobileUa || isNarrowTouch;
+    } catch {
+      return false;
+    }
+  });
+  const isAppleMobile =
+    typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+  const dismissDesktopModeTip = useCallback(() => {
+    setShowDesktopModeTip(false);
+    try {
+      localStorage.setItem('audioflix_desktop_tip_dismissed', 'true');
+    } catch {}
+  }, []);
 
   const deckARef = useRef<HTMLAudioElement | null>(null);
   const deckBRef = useRef<HTMLAudioElement | null>(null);
   const activeDeckRef = useRef<'A' | 'B'>('A');
 
-  const [currentAudioUrl, setCurrentAudioUrl] = useState<string>(() => (currentTrack ? getStreamUrl(currentTrack) : ''));
-  const bufferTimeoutRef = useRef<any>(null);
+  // Motor oficial YouTube IFrame Player API (para catálogo online — reprodução direta no navegador)
+  const engineModeRef = useRef<'youtube' | 'audio'>(isTrackDeviceAudio(currentTrack) ? 'audio' : 'youtube');
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const ytReadyRef = useRef<boolean>(false);
+  const ytInitializingRef = useRef<boolean>(false);
+  const pendingYtVideoIdRef = useRef<string | null>(null);
+  const loadRequestSeqRef = useRef<number>(0);
+  const hasInitializedTrackRef = useRef<boolean>(false);
+  const copyFeedbackTimerRef = useRef<any>(null);
+
+  const [playerError, setPlayerError] = useState<string | null>(null);
   const consecutiveErrorsRef = useRef(0);
 
   const getActiveAudio = useCallback(() => {
@@ -148,7 +205,6 @@ export default function AudioFlixPlayer({
   const {
     isFavorite,
     toggleFavorite,
-    openAddToPlaylistModal,
     queue,
     favorites,
     isQueueOpen,
@@ -158,16 +214,21 @@ export default function AudioFlixPlayer({
   } = usePlaylistContext();
 
   const isFav = isFavorite(activeTrack.id);
-  const isDeviceTrack = !!(
-    activeTrack?.isDeviceAudio ||
-    String(activeTrack?.id || '').startsWith('device_') ||
-    activeTrack?.artist === 'Dispositivo / Pendrive'
-  );
+  const isDeviceTrack = isTrackDeviceAudio(activeTrack);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const wakeLockRef = useRef<any>(null);
   const lastPlaylistIndexRef = useRef<number>(-1);
-  const transitionToTrackRef = useRef<(t: PlayerTrack) => void>(() => {});
+  const transitionToTrackRef = useRef<(t: PlayerTrack, forceReload?: boolean) => void>(() => {});
+  const volumeRef = useRef<number>(volume);
+  const isMutedRef = useRef<boolean>(isMuted);
+  const displayedTrackRef = useRef<PlayerTrack>(displayedTrack);
+  const onPlayStateChangeRef = useRef(onPlayStateChange);
+
+  useEffect(() => { volumeRef.current = volume; }, [volume]);
+  useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
+  useEffect(() => { displayedTrackRef.current = displayedTrack; }, [displayedTrack]);
+  useEffect(() => { onPlayStateChangeRef.current = onPlayStateChange; }, [onPlayStateChange]);
 
   // Rastreia o índice atual caso a música tocando pertença à playlist principal
   useEffect(() => {
@@ -230,6 +291,9 @@ export default function AudioFlixPlayer({
     // Helper para verificar se faixa local de dispositivo possui previewUrl ativa neste aparelho
     const isTrackPlayable = (t: PlayerTrack | null | undefined): boolean => {
       if (!t) return false;
+      if (t.offlineId || t.driveFileId || String(t.id || '').startsWith('offline_') || String(t.id || '').startsWith('gdrive_')) {
+        return true;
+      }
       const isDevice = Boolean(
         t.isDeviceAudio ||
         String(t.id || '').startsWith('device_') ||
@@ -301,73 +365,21 @@ export default function AudioFlixPlayer({
     return null;
   }, [queue, displayedTrack, currentTrack, playlist, isLooping, favorites]);
 
-  // Prepara e pré-aquece no backend a próxima música e as próximas da playlist/fila
+  // Pré-resolve o videoId do YouTube da próxima faixa em memória (sem baixar áudio no servidor)
   const prepareNextTrack = useCallback(() => {
     const next = peekNextTrack();
-    if (!next) return;
+    if (!next || isTrackDeviceAudio(next)) return;
     const cur = displayedTrack || currentTrack;
     if (String(next.id) === String(cur?.id)) return;
+    resolveYouTubeVideoId(next).catch(() => {});
+  }, [peekNextTrack, isTrackDeviceAudio, displayedTrack, currentTrack]);
 
-    const nextStreamUrl = getStreamUrl(next);
-    if (!nextStreamUrl) return;
-
-    // Aquece o cache do backend com request HEAD
-    if (nextStreamUrl.startsWith('/api/music/stream-audio')) {
-      fetch(nextStreamUrl, { method: 'HEAD' }).catch(() => {});
-    }
-
-    // Coleta a próxima música e mais faixas da playlist/fila para pré-aquecer em paralelo
-    const upcomingToPrefetch: any[] = [next];
-    if (queue && queue.length > 0) {
-      for (const q of queue) {
-        if (String(q.id) !== String(next.id) && !q.isDeviceAudio) {
-          upcomingToPrefetch.push(q);
-          break;
-        }
-      }
-    }
-    if (playlist && playlist.length > 0) {
-      const curIdx = playlist.findIndex((t) => String(t.id) === String(cur?.id));
-      if (curIdx >= 0) {
-        for (let i = curIdx + 1; i < Math.min(playlist.length, curIdx + 3); i++) {
-          if (!playlist[i].isDeviceAudio && String(playlist[i].id) !== String(next.id)) {
-            upcomingToPrefetch.push(playlist[i]);
-          }
-        }
-      }
-    }
-
-    fetch('/api/music/prefetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tracks: upcomingToPrefetch })
-    }).catch(() => {});
-  }, [peekNextTrack, displayedTrack, currentTrack, queue, playlist]);
-
-  // Pré-aquecimento automático em segundo plano assim que a fila ou playlist é atualizada
+  // Pré-resolução leve de videoId da próxima faixa da fila/playlist para troca instantânea no player do YouTube
   useEffect(() => {
-    const upcoming: any[] = [];
-    if (queue && queue.length > 0) {
-      for (const t of queue.slice(0, 2)) {
-        if (!t.isDeviceAudio) upcoming.push(t);
-      }
-    }
-    if (playlist && playlist.length > 0 && displayedTrack) {
-      const curIdx = playlist.findIndex((t) => String(t.id) === String(displayedTrack.id));
-      if (curIdx >= 0) {
-        for (let i = curIdx + 1; i < Math.min(playlist.length, curIdx + 3); i++) {
-          if (!playlist[i].isDeviceAudio) upcoming.push(playlist[i]);
-        }
-      }
-    }
-    if (upcoming.length === 0) return;
-
-    fetch('/api/music/prefetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tracks: upcoming })
-    }).catch(() => {});
-  }, [queue, playlist, displayedTrack]);
+    const next = peekNextTrack();
+    if (!next || isTrackDeviceAudio(next)) return;
+    resolveYouTubeVideoId(next).catch(() => {});
+  }, [peekNextTrack, isTrackDeviceAudio]);
 
   // Pular para o próximo na lista de reprodução, fila ou favoritas
   const handleNext = useCallback(() => {
@@ -387,17 +399,26 @@ export default function AudioFlixPlayer({
 
   // Mudar posição do cursor de reprodução (Scrubbing milimétrico)
   const handleSeek = useCallback((newSeconds: number) => {
-    setCurrentTime(newSeconds);
-    const activeAudio = getActiveAudio();
-    if (activeAudio) {
-      activeAudio.currentTime = newSeconds;
+    const clamped = Math.max(0, newSeconds);
+    setCurrentTime(clamped);
+    if (engineModeRef.current === 'youtube') {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.seekTo(clamped, true);
+        } catch {}
+      }
+    } else {
+      const activeAudio = getActiveAudio();
+      if (activeAudio) {
+        activeAudio.currentTime = clamped;
+      }
     }
     if ('mediaSession' in navigator && navigator.mediaSession.setPositionState) {
       try {
         navigator.mediaSession.setPositionState({
           duration: Math.max(1, duration),
           playbackRate: isPlaying ? 1 : 0,
-          position: Math.min(newSeconds, duration)
+          position: Math.min(clamped, Math.max(1, duration))
         });
       } catch {}
     }
@@ -407,12 +428,23 @@ export default function AudioFlixPlayer({
   const handleEnded = useCallback(() => {
     if (isLooping) {
       handleSeek(0);
-      const activeAudio = getActiveAudio();
-      activeAudio?.play().catch(() => {});
+      if (engineModeRef.current === 'youtube') {
+        try {
+          ytPlayerRef.current?.playVideo();
+        } catch {}
+      } else {
+        const activeAudio = getActiveAudio();
+        activeAudio?.play().catch(() => {});
+      }
     } else {
       handleNext();
     }
   }, [isLooping, handleSeek, handleNext, getActiveAudio]);
+
+  const handleEndedRef = useRef(handleEnded);
+  useEffect(() => { handleEndedRef.current = handleEnded; }, [handleEnded]);
+  const prepareNextTrackRef = useRef(prepareNextTrack);
+  useEffect(() => { prepareNextTrackRef.current = prepareNextTrack; }, [prepareNextTrack]);
 
   // Voltar para o anterior na lista de reprodução
   const handlePrev = useCallback(() => {
@@ -438,59 +470,227 @@ export default function AudioFlixPlayer({
     }
   }, [currentTime, playlist, onTrackChange, currentTrack, handleSeek]);
 
-  // Transição suave aperfeiçoada: Mantém a música atual tocando até a próxima conectar,
-  // baixando gradualmente o volume apenas no momento da troca para NUNCA cortar o início da próxima faixa!
-  const transitionToTrack = useCallback((targetTrack: PlayerTrack) => {
-    if (!targetTrack) return;
+  // Inicializa (uma única vez) e carrega um vídeo no player oficial do YouTube (IFrame API)
+  const loadYouTubeVideo = useCallback(async (videoId: string, requestSeq: number) => {
+    pendingYtVideoIdRef.current = videoId;
 
-    const currentDeckId = activeDeckRef.current;
-    const currentDeck = currentDeckId === 'A' ? deckARef.current : deckBRef.current;
-    const nextDeckId = currentDeckId === 'A' ? 'B' : 'A';
-    const nextDeck = nextDeckId === 'A' ? deckARef.current : deckBRef.current;
-
-    // Se já é a mesma faixa ativa:
-    if (displayedTrack && String(displayedTrack.id) === String(targetTrack.id)) {
-      if (currentDeck && currentDeck.paused) {
-        currentDeck.play().catch(() => {});
-        setIsPlaying(true);
-        onPlayStateChange?.(true);
+    if (ytPlayerRef.current && ytReadyRef.current) {
+      try {
+        ytPlayerRef.current.setVolume(volumeRef.current);
+        if (isMutedRef.current) {
+          ytPlayerRef.current.mute();
+        } else {
+          ytPlayerRef.current.unMute();
+        }
+        ytPlayerRef.current.loadVideoById(videoId, 0);
+        ytPlayerRef.current.playVideo();
+      } catch (err) {
+        console.warn('[YT Player] Erro ao carregar vídeo:', err);
       }
       return;
     }
 
-    // Análise rápida de disponibilidade para faixas locais
-    const isDevice = Boolean(
-      targetTrack.isDeviceAudio ||
-      String(targetTrack.id || '').startsWith('device_') ||
-      targetTrack.artist === 'Dispositivo / Pendrive' ||
-      (targetTrack.previewUrl && (targetTrack.previewUrl.startsWith('blob:') || targetTrack.previewUrl.startsWith('data:')))
-    );
-    if (isDevice && (!targetTrack.previewUrl || (!targetTrack.previewUrl.startsWith('blob:') && !targetTrack.previewUrl.startsWith('data:')))) {
-      showToast(`⚠️ Faixa local "${targetTrack.title}" não disponível neste aparelho. Pulando...`);
-      setTimeout(() => handleNext(), 350);
+    if (ytInitializingRef.current) {
+      // onReady vai consumir pendingYtVideoIdRef.current automaticamente
       return;
     }
 
-    const targetVolume = isMuted ? 0 : volume / 100;
-    const isCurrentPlaying = Boolean(
-      currentDeck &&
-      !currentDeck.paused &&
-      !currentDeck.ended &&
-      currentDeck.currentTime > 0
-    );
+    ytInitializingRef.current = true;
+    try {
+      const YT = await loadYouTubeIframeAPI();
+      if (requestSeq !== loadRequestSeqRef.current || engineModeRef.current !== 'youtube') {
+        ytInitializingRef.current = false;
+        return;
+      }
 
-    // Salva o título da faixa que CONTINUA TOCANDO para informar ao usuário
-    if (displayedTrack?.title) {
-      setOutgoingTrackTitle(displayedTrack.title);
+      const host = ytHostRef.current;
+      if (!host) {
+        ytInitializingRef.current = false;
+        return;
+      }
+
+      // Garante um nó filho limpo para o YT.Player substituir pelo <iframe>
+      host.innerHTML = '';
+      const targetEl = document.createElement('div');
+      targetEl.style.width = '100%';
+      targetEl.style.height = '100%';
+      host.appendChild(targetEl);
+
+      const initialVideoId = pendingYtVideoIdRef.current || videoId;
+
+      ytPlayerRef.current = new YT.Player(targetEl, {
+        width: '100%',
+        height: '100%',
+        videoId: initialVideoId,
+        playerVars: {
+          autoplay: 1,
+          controls: 1,
+          playsinline: 1,
+          rel: 0,
+          modestbranding: 1,
+          enablejsapi: 1,
+          origin: window.location.origin
+        },
+        events: {
+          onReady: (event) => {
+            ytReadyRef.current = true;
+            ytInitializingRef.current = false;
+            try {
+              event.target.setVolume(volumeRef.current);
+              if (isMutedRef.current) {
+                event.target.mute();
+              } else {
+                event.target.unMute();
+              }
+              if (engineModeRef.current === 'youtube') {
+                const targetId = pendingYtVideoIdRef.current;
+                if (targetId && targetId !== initialVideoId) {
+                  event.target.loadVideoById(targetId, 0);
+                }
+                event.target.playVideo();
+              } else {
+                event.target.pauseVideo();
+              }
+            } catch {}
+          },
+          onStateChange: (event) => {
+            if (engineModeRef.current !== 'youtube') return;
+            const state = event.data;
+            if (state === 1) {
+              // PLAYING
+              setIsAudioBuffering(false);
+              setIsTransitioning(false);
+              isTransitioningRef.current = false;
+              setHasAudioStarted(true);
+              setIsPlaying(true);
+              setPlayerError(null);
+              consecutiveErrorsRef.current = 0;
+              onPlayStateChangeRef.current?.(true);
+              try {
+                const d = event.target.getDuration();
+                if (Number.isFinite(d) && d > 0) {
+                  setDuration(Math.floor(d));
+                }
+              } catch {}
+              requestWakeLock();
+              initWebAudioKeepAlive();
+              prepareNextTrackRef.current();
+            } else if (state === 2) {
+              // PAUSED
+              setIsPlaying(false);
+              setIsAudioBuffering(false);
+              onPlayStateChangeRef.current?.(false);
+              releaseWakeLock();
+            } else if (state === 3) {
+              // BUFFERING
+              setIsAudioBuffering(true);
+            } else if (state === 0) {
+              // ENDED
+              handleEndedRef.current();
+            }
+          },
+          onError: (event) => {
+            if (engineModeRef.current !== 'youtube') return;
+            setIsAudioBuffering(false);
+            setIsPlaying(false);
+            onPlayStateChangeRef.current?.(false);
+            const code = event.data;
+            const title = displayedTrackRef.current?.title || 'esta música';
+            if (code === 101 || code === 150) {
+              setPlayerError(`O YouTube restringiu a reprodução incorporada de "${title}". Use "Copiar link" ou pule para a próxima.`);
+            } else if (code === 100) {
+              setPlayerError(`Vídeo não encontrado ou removido para "${title}".`);
+            } else {
+              setPlayerError(`Não foi possível reproduzir "${title}" no player do YouTube. Tente novamente.`);
+            }
+          }
+        }
+      });
+    } catch (err: any) {
+      ytInitializingRef.current = false;
+      if (requestSeq === loadRequestSeqRef.current && engineModeRef.current === 'youtube') {
+        setIsAudioBuffering(false);
+        setIsPlaying(false);
+        onPlayStateChangeRef.current?.(false);
+        setPlayerError(err?.message || 'Não foi possível carregar o player oficial do YouTube.');
+      }
     }
+  }, [requestWakeLock, releaseWakeLock, initWebAudioKeepAlive]);
 
-    setDisplayedTrack(targetTrack);
-    setIsAudioBuffering(true);
-    setIsPlaying(true);
-    onPlayStateChange?.(true);
-    if (targetTrack.durationSeconds) setDuration(targetTrack.durationSeconds);
+  // Destrói a instância do YouTube Player ao desmontar o componente
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current) {
+        clearTimeout(copyFeedbackTimerRef.current);
+      }
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {}
+        ytPlayerRef.current = null;
+        ytReadyRef.current = false;
+        ytInitializingRef.current = false;
+      }
+    };
+  }, []);
 
-    const streamUrl = getStreamUrl(targetTrack);
+  // Polling de progresso (250ms) enquanto uma faixa online toca no YouTube IFrame Player
+  useEffect(() => {
+    if (isDeviceTrack || !isPlaying) return;
+    const interval = window.setInterval(() => {
+      if (engineModeRef.current !== 'youtube' || !ytPlayerRef.current || !ytReadyRef.current) return;
+      try {
+        const ct = ytPlayerRef.current.getCurrentTime();
+        const d = ytPlayerRef.current.getDuration();
+        if (Number.isFinite(ct) && ct >= 0) {
+          setCurrentTime(Math.floor(ct));
+          if (ct > 0) {
+            setHasAudioStarted(true);
+            setIsAudioBuffering(false);
+          }
+        }
+        if (Number.isFinite(d) && d > 0) {
+          setDuration(Math.floor(d));
+        }
+      } catch {}
+    }, 250);
+    return () => window.clearInterval(interval);
+  }, [isDeviceTrack, isPlaying]);
+
+  // Copiar link oficial do YouTube com 1 clique
+  const handleCopyYouTubeLink = useCallback(async () => {
+    if (isDeviceTrack || isCopyingLink) return;
+    setIsCopyingLink(true);
+    try {
+      let videoId = isValidYouTubeId(resolvedVideoId) ? resolvedVideoId : null;
+      if (!videoId) {
+        videoId = await resolveYouTubeVideoId(activeTrack);
+        if (videoId) setResolvedVideoId(videoId);
+      }
+      if (!videoId) {
+        showToast('Não foi possível encontrar o link do YouTube para esta música.');
+        return;
+      }
+      const url = getYouTubeWatchUrl(videoId);
+      const ok = await copyTextToClipboard(url);
+      if (ok) {
+        setCopiedLink(true);
+        showToast('Link do YouTube copiado!');
+        if (copyFeedbackTimerRef.current) clearTimeout(copyFeedbackTimerRef.current);
+        copyFeedbackTimerRef.current = setTimeout(() => setCopiedLink(false), 2200);
+      } else {
+        showToast(`Link: ${url}`);
+      }
+    } finally {
+      setIsCopyingLink(false);
+    }
+  }, [isDeviceTrack, isCopyingLink, resolvedVideoId, activeTrack, showToast]);
+
+  // Transição de faixa: roteia arquivos locais para <audio> nativo e catálogo online para YouTube IFrame API
+  const transitionToTrack = useCallback((targetTrack: PlayerTrack, forceReload: boolean = false) => {
+    if (!targetTrack) return;
+
+    const isDevice = isTrackDeviceAudio(targetTrack);
 
     // Cancela qualquer transição anterior pendente
     if (crossfadeTimerRef.current) {
@@ -502,91 +702,260 @@ export default function AudioFlixPlayer({
       transitionTimeoutRef.current = null;
     }
 
-    const t0Transition = performance.now();
-    console.log(`[PERF FRONTEND] [${new Date().toISOString()}] Clique / Início da transição de faixa: "${targetTrack.title}" - ${targetTrack.artist} (ID: ${targetTrack.id}, YT: ${targetTrack.youtubeId || 'none'})`);
+    // Se é música do catálogo online -> YouTube IFrame Player API
+    if (!isDevice) {
+      if (
+        !forceReload &&
+        engineModeRef.current === 'youtube' &&
+        hasInitializedTrackRef.current &&
+        displayedTrack &&
+        String(displayedTrack.id) === String(targetTrack.id) &&
+        resolvedVideoId
+      ) {
+        if (ytPlayerRef.current && ytReadyRef.current) {
+          try {
+            ytPlayerRef.current.playVideo();
+          } catch {}
+        }
+        setIsPlaying(true);
+        onPlayStateChange?.(true);
+        return;
+      }
 
-    // Interrompe imediatamente a faixa anterior para conexão e carregamento instantâneo
+      const seq = ++loadRequestSeqRef.current;
+      engineModeRef.current = 'youtube';
+      hasInitializedTrackRef.current = true;
+
+      // Para e limpa ambos os decks nativos de áudio local
+      [deckARef.current, deckBRef.current].forEach((deck) => {
+        if (deck) {
+          deck.pause();
+          deck.removeAttribute('src');
+        }
+      });
+
+      if (displayedTrack?.title) {
+        setOutgoingTrackTitle(displayedTrack.title);
+      }
+
+      setPlayerError(null);
+      setDisplayedTrack(targetTrack);
+      setCurrentTime(0);
+      setHasAudioStarted(false);
+      setIsAudioBuffering(true);
+      setIsTransitioning(false);
+      isTransitioningRef.current = false;
+      setIsPlaying(true);
+      setCopiedLink(false);
+      onPlayStateChange?.(true);
+      if (targetTrack.durationSeconds && targetTrack.durationSeconds > 0) {
+        setDuration(targetTrack.durationSeconds);
+      }
+
+      const immediateId = isValidYouTubeId(targetTrack.youtubeId)
+        ? targetTrack.youtubeId.trim()
+        : isValidYouTubeId(targetTrack.id)
+          ? targetTrack.id.trim()
+          : null;
+
+      setResolvedVideoId(immediateId);
+
+      resolveYouTubeVideoId(targetTrack).then((videoId) => {
+        if (seq !== loadRequestSeqRef.current || engineModeRef.current !== 'youtube') return;
+        if (!videoId) {
+          setIsAudioBuffering(false);
+          setIsPlaying(false);
+          onPlayStateChange?.(false);
+          setPlayerError(`Não foi possível encontrar "${targetTrack.title}" no YouTube.`);
+          return;
+        }
+        setResolvedVideoId(videoId);
+        loadYouTubeVideo(videoId, seq);
+      });
+      return;
+    }
+
+    // Caso contrário: faixa local do dispositivo / pendrive -> HTML5 <audio> nativo
+    const currentDeckId = activeDeckRef.current;
+    const currentDeck = currentDeckId === 'A' ? deckARef.current : deckBRef.current;
+    const nextDeckId = currentDeckId === 'A' ? 'B' : 'A';
+    const nextDeck = nextDeckId === 'A' ? deckARef.current : deckBRef.current;
+    const currentDeckHasSrc = Boolean(currentDeck && currentDeck.getAttribute('src'));
+
+    if (
+      !forceReload &&
+      engineModeRef.current === 'audio' &&
+      currentDeckHasSrc &&
+      displayedTrack &&
+      String(displayedTrack.id) === String(targetTrack.id)
+    ) {
+      if (currentDeck && currentDeck.paused) {
+        currentDeck.play().catch(() => {});
+        setIsPlaying(true);
+        onPlayStateChange?.(true);
+      }
+      return;
+    }
+
+    const hasOfflineOrDrive = Boolean(
+      targetTrack.offlineId ||
+      targetTrack.driveFileId ||
+      String(targetTrack.id || '').startsWith('offline_') ||
+      String(targetTrack.id || '').startsWith('gdrive_')
+    );
+    const hasImmediateLocalUrl = Boolean(
+      targetTrack.previewUrl &&
+      (targetTrack.previewUrl.startsWith('blob:') || targetTrack.previewUrl.startsWith('data:'))
+    );
+
+    if (!hasOfflineOrDrive && !hasImmediateLocalUrl) {
+      showToast(`⚠️ Faixa local "${targetTrack.title}" não disponível neste aparelho. Pulando...`);
+      setTimeout(() => handleNext(), 350);
+      return;
+    }
+
+    // Invalida buscas pendentes do YouTube e pausa o player do YouTube se estiver ativo
+    const seq = ++loadRequestSeqRef.current;
+    engineModeRef.current = 'audio';
+    hasInitializedTrackRef.current = true;
+    pendingYtVideoIdRef.current = null;
+    if (ytPlayerRef.current && ytReadyRef.current) {
+      try {
+        ytPlayerRef.current.pauseVideo();
+      } catch {}
+    }
+
+    const targetVolume = isMuted ? 0 : volume / 100;
+
+    if (displayedTrack?.title) {
+      setOutgoingTrackTitle(displayedTrack.title);
+    }
+
+    setPlayerError(null);
+    setResolvedVideoId(null);
+    setShowVideoPreview(false);
+    setCopiedLink(false);
+    setDisplayedTrack(targetTrack);
+    setCurrentTime(0);
+    setHasAudioStarted(false);
+    setIsAudioBuffering(true);
+    setIsPlaying(true);
+    onPlayStateChange?.(true);
+    if (targetTrack.durationSeconds && targetTrack.durationSeconds > 0) {
+      setDuration(targetTrack.durationSeconds);
+    }
+
+    // Troca o deck ativo primeiro para ignorar qualquer evento de aborto/erro do deck anterior
+    activeDeckRef.current = nextDeckId;
+
     if (currentDeck) {
       currentDeck.pause();
       currentDeck.removeAttribute('src');
     }
 
-    activeDeckRef.current = nextDeckId;
-    if (nextDeck) {
-      nextDeck.currentTime = 0; // Garante início estritamente no 0:00 sem cortes
+    const playResolvedUrl = (srcUrl: string) => {
+      if (seq !== loadRequestSeqRef.current || engineModeRef.current !== 'audio' || !nextDeck) return;
+      nextDeck.currentTime = 0;
       nextDeck.volume = targetVolume;
-      nextDeck.src = streamUrl;
-      console.log(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] src do <audio> definido para: ${streamUrl}`);
+      nextDeck.src = srcUrl;
       nextDeck.load();
 
-      // Instrumentação de eventos de performance no Deck Ativo
-      const onPerfLoadedMetadata = () => {
-        console.log(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] Evento 'loadedmetadata' disparou. Duração: ${nextDeck.duration}s`);
-      };
-      const onPerfCanPlay = () => {
-        console.log(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] Evento 'canplay' disparou. Buffer suficiente para começar.`);
-      };
-      const onPerfPlaying = () => {
-        console.log(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] Evento 'playing' disparou! O áudio está TOCANDO agora no navegador!`);
-      };
-
-      nextDeck.addEventListener('loadedmetadata', onPerfLoadedMetadata, { once: true });
-      nextDeck.addEventListener('canplay', onPerfCanPlay, { once: true });
-      nextDeck.addEventListener('playing', onPerfPlaying, { once: true });
-
-      // Monitor de primeiro frame sonoro: garante que a reprodução inicie rigorosamente em 0:00
-      const onFirstPlay = () => {
-        if (nextDeck && nextDeck.currentTime > 0.08 && !hasAudioStarted) {
-          nextDeck.currentTime = 0;
-        }
-      };
-      nextDeck.addEventListener('playing', onFirstPlay, { once: true });
-
       nextDeck.play().then(() => {
-        console.log(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] nextDeck.play() Promise RESOLVIDA com sucesso.`);
+        if (seq !== loadRequestSeqRef.current) return;
         setIsAudioBuffering(false);
         setIsTransitioning(false);
         isTransitioningRef.current = false;
         setHasAudioStarted(true);
         consecutiveErrorsRef.current = 0;
-        prepareNextTrack();
-      }).catch((err) => {
-        console.warn(`[PERF FRONTEND] [+${(performance.now() - t0Transition).toFixed(1)}ms] nextDeck.play() rejeitado/aguardando:`, err);
+      }).catch(() => {
         if (nextDeck) nextDeck.volume = targetVolume;
       });
+    };
+
+    if (hasImmediateLocalUrl && targetTrack.previewUrl) {
+      playResolvedUrl(targetTrack.previewUrl);
+      return;
     }
 
-    const ytId = targetTrack.youtubeId || (typeof targetTrack.id === 'string' && targetTrack.id.length === 11 ? targetTrack.id : '');
-    if (ytId) {
-      setResolvedVideoId(ytId);
-    }
+    // Resolve áudio assincronamente do IndexedDB (100% offline) ou da API do Google Drive
+    (async () => {
+      try {
+        const candidateOfflineIds: string[] = [];
+        if (targetTrack.offlineId) candidateOfflineIds.push(targetTrack.offlineId);
+        const strId = String(targetTrack.id || '');
+        if ((strId.startsWith('offline_') || strId.startsWith('gdrive_')) && !candidateOfflineIds.includes(strId)) {
+          candidateOfflineIds.push(strId);
+        }
+        if (targetTrack.driveFileId) {
+          const gId = `gdrive_${targetTrack.driveFileId}`;
+          if (!candidateOfflineIds.includes(gId)) candidateOfflineIds.push(gId);
+        }
 
-    // Monitora cache em disco em segundo plano para o arquivo definitivo do servidor
-    if (!isDevice) {
-      const checkTimer = setTimeout(() => {
-        fetch(`/api/music/cached-status?title=${encodeURIComponent(targetTrack.title)}&artist=${encodeURIComponent(targetTrack.artist)}&youtubeId=${encodeURIComponent(ytId)}`)
-          .then(r => r.json())
-          .then(status => {
-            const activeAudio = getActiveAudio();
-            if (status && status.cached && activeAudio) {
-              const freshUrl = getStreamUrl(targetTrack);
-              if (freshUrl && !freshUrl.includes('previewUrl=')) {
-                console.log('[Player] Cache do servidor sincronizado com sucesso.');
-              }
-            }
-          })
-          .catch(() => {});
-      }, 8000);
-      return () => clearTimeout(checkTimer);
-    }
-  }, [displayedTrack, isMuted, volume, showToast, onPlayStateChange, handleNext, prepareNextTrack, getActiveAudio]);
+        for (const oid of candidateOfflineIds) {
+          const cachedUrl = await getOfflineAudioUrl(oid);
+          if (cachedUrl) {
+            playResolvedUrl(cachedUrl);
+            return;
+          }
+        }
+
+        const driveId =
+          targetTrack.driveFileId ||
+          (strId.startsWith('gdrive_') ? strId.slice('gdrive_'.length) : '');
+
+        if (driveId) {
+          const token = getDriveAccessToken();
+          if (!token) {
+            throw new DriveAuthExpiredError(
+              `Conecte sua conta no menu "Google Drive & Offline" para tocar "${targetTrack.title}".`
+            );
+          }
+          const driveUrl = await getOrFetchDriveAudioUrl(token, driveId);
+          playResolvedUrl(driveUrl);
+          return;
+        }
+
+        throw new Error(`Arquivo offline "${targetTrack.title}" não encontrado neste aparelho.`);
+      } catch (err: any) {
+        if (seq !== loadRequestSeqRef.current || engineModeRef.current !== 'audio') return;
+        setIsAudioBuffering(false);
+        setIsPlaying(false);
+        onPlayStateChange?.(false);
+        setPlayerError(err?.message || `Não foi possível carregar "${targetTrack.title}".`);
+      }
+    })();
+  }, [isTrackDeviceAudio, displayedTrack, resolvedVideoId, isMuted, volume, showToast, onPlayStateChange, handleNext, loadYouTubeVideo]);
 
   useEffect(() => {
     transitionToTrackRef.current = transitionToTrack;
   }, [transitionToTrack]);
 
-  // Controles de Play / Pause (Funcionamento 100% imediato e sincronizado)
+  // Controles de Play / Pause (sincronizado com YouTube IFrame API e <audio> local)
   const togglePlay = useCallback(() => {
+    if (engineModeRef.current === 'youtube') {
+      const player = ytPlayerRef.current;
+      let shouldPlay = !isPlaying;
+      if (player && ytReadyRef.current) {
+        try {
+          const state = player.getPlayerState();
+          shouldPlay = state !== 1;
+          if (shouldPlay) {
+            player.setVolume(volume);
+            if (isMuted) player.mute(); else player.unMute();
+            player.playVideo();
+            requestWakeLock();
+            initWebAudioKeepAlive();
+          } else {
+            player.pauseVideo();
+            releaseWakeLock();
+          }
+        } catch {}
+      }
+      setIsPlaying(shouldPlay);
+      onPlayStateChange?.(shouldPlay);
+      return;
+    }
+
     const activeDeck = getActiveAudio();
     const shouldPlay = activeDeck ? activeDeck.paused : !isPlaying;
     setIsPlaying(shouldPlay);
@@ -619,7 +988,7 @@ export default function AudioFlixPlayer({
     registerTogglePlay?.(togglePlay);
   }, [registerTogglePlay, togglePlay]);
 
-  // Atualiza volume nos elementos de áudio nativos
+  // Atualiza volume nos elementos de áudio nativos e no YouTube IFrame Player
   useEffect(() => {
     const targetVol = isMuted ? 0 : volume / 100;
     const activeAudio = getActiveAudio();
@@ -631,6 +1000,16 @@ export default function AudioFlixPlayer({
     if (inactiveAudio && !isTransitioningRef.current) {
       inactiveAudio.volume = 0;
       inactiveAudio.muted = isMuted;
+    }
+    if (ytPlayerRef.current && ytReadyRef.current) {
+      try {
+        ytPlayerRef.current.setVolume(volume);
+        if (isMuted) {
+          ytPlayerRef.current.mute();
+        } else {
+          ytPlayerRef.current.unMute();
+        }
+      } catch {}
     }
   }, [volume, isMuted, getActiveAudio, getInactiveAudio]);
 
@@ -653,8 +1032,12 @@ export default function AudioFlixPlayer({
       navigator.mediaSession.setActionHandler('play', () => {
         setIsPlaying(true);
         onPlayStateChange?.(true);
-        const a = getActiveAudio();
-        if (a) a.play().catch(() => {});
+        if (engineModeRef.current === 'youtube') {
+          try { ytPlayerRef.current?.playVideo(); } catch {}
+        } else {
+          const a = getActiveAudio();
+          if (a) a.play().catch(() => {});
+        }
         requestWakeLock();
         initWebAudioKeepAlive();
       });
@@ -662,8 +1045,12 @@ export default function AudioFlixPlayer({
       navigator.mediaSession.setActionHandler('pause', () => {
         setIsPlaying(false);
         onPlayStateChange?.(false);
-        const a = getActiveAudio();
-        if (a) a.pause();
+        if (engineModeRef.current === 'youtube') {
+          try { ytPlayerRef.current?.pauseVideo(); } catch {}
+        } else {
+          const a = getActiveAudio();
+          if (a) a.pause();
+        }
         releaseWakeLock();
       });
 
@@ -691,16 +1078,21 @@ export default function AudioFlixPlayer({
     }
   }, [currentTrack, playlist, handleNext, handlePrev, handleSeek, currentTime, duration, requestWakeLock, releaseWakeLock, initWebAudioKeepAlive, onPlayStateChange, getActiveAudio, activeTrack]);
 
-  // Atualização contínua do estado de posição na Media Session (Permite scrub na tela de bloqueio do celular)
+  // Atualização contínua do estado de posição e reprodução na Media Session (Permite scrub na tela de bloqueio do celular)
   useEffect(() => {
-    if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && duration > 0 && hasAudioStarted) {
+    if ('mediaSession' in navigator) {
       try {
-        navigator.mediaSession.setPositionState({
-          duration: Math.max(1, duration),
-          playbackRate: isPlaying ? 1 : 0,
-          position: Math.min(currentTime, duration)
-        });
+        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
       } catch {}
+      if (navigator.mediaSession.setPositionState && duration > 0 && hasAudioStarted) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: Math.max(1, duration),
+            playbackRate: isPlaying ? 1 : 0,
+            position: Math.min(currentTime, duration)
+          });
+        } catch {}
+      }
     }
   }, [currentTime, duration, isPlaying, hasAudioStarted]);
 
@@ -708,8 +1100,8 @@ export default function AudioFlixPlayer({
   useEffect(() => {
     if (!currentTrack) return;
 
-    if (!deckARef.current?.src && !deckBRef.current?.src) {
-      transitionToTrack(currentTrack);
+    if (!hasInitializedTrackRef.current) {
+      transitionToTrack(currentTrack, true);
       return;
     }
 
@@ -718,217 +1110,185 @@ export default function AudioFlixPlayer({
     }
 
     transitionToTrack(currentTrack);
-  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, transitionToTrack]);
+  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, transitionToTrack, displayedTrack]);
 
   const handleEngineError = () => {
     setIsAudioBuffering(false);
-    console.warn('Erro ao reproduzir faixa no reprodutor nativo:', displayedTrack?.title);
-    consecutiveErrorsRef.current += 1;
-    if (consecutiveErrorsRef.current > 5) {
-      showToast('⚠️ Músicas indisponíveis neste aparelho. Reprodução pausada.');
-      setIsPlaying(false);
-      onPlayStateChange?.(false);
-      consecutiveErrorsRef.current = 0;
-      return;
-    }
+    setIsPlaying(false);
+    onPlayStateChange?.(false);
+    console.warn("Erro ao reproduzir faixa no reprodutor nativo:", displayedTrack?.title);
+    setPlayerError(`Não foi possível carregar "${displayedTrack?.title || "esta música"}". Tente novamente.`);
+  };
 
-    showToast(`⚠️ Faixa indisponível ("${displayedTrack?.title || 'Música'}"). Pulando para a próxima...`);
-    setTimeout(() => {
-      handleNext();
-    }, 400);
+  const handleRetry = () => {
+    setPlayerError(null);
+    if (displayedTrack) {
+      transitionToTrack(displayedTrack, true);
+    }
   };
 
   return (
     <>
-      {/* DECK A: MOTOR NATIVO A (CROSSFADE CONTÍNUO SEM CORTE DE SOM) */}
+      {/* PLAYER OFICIAL DO YOUTUBE (IFRAME API) — MONTADO DE FORMA PERSISTENTE (nunca display:none e >= 200x200) */}
+      <div
+        className={
+          showVideoPreview && !isDeviceTrack
+            ? playerMode === 'expanded'
+              ? 'fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[90vw] max-w-md rounded-2xl overflow-hidden shadow-2xl shadow-black/80 border border-emerald-500/40 bg-black flex flex-col'
+              : 'fixed bottom-24 right-4 z-[60] w-72 sm:w-96 rounded-2xl overflow-hidden shadow-2xl shadow-black/80 border border-slate-700 bg-black flex flex-col'
+            : 'fixed bottom-0 left-0 w-[200px] h-[200px] opacity-0 pointer-events-none -z-10 overflow-hidden'
+        }
+        aria-hidden={!(showVideoPreview && !isDeviceTrack)}
+      >
+        {showVideoPreview && !isDeviceTrack && (
+          <div className="flex items-center justify-between px-3 py-1.5 bg-slate-950/95 border-b border-slate-800 text-[11px] text-slate-300">
+            <span className="truncate font-semibold flex items-center gap-1.5">
+              <Video className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">{activeTrack.title}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowVideoPreview(false)}
+              className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition cursor-pointer shrink-0 ml-2"
+              title="Ocultar vídeo (o áudio continua tocando)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        <div
+          ref={ytHostRef}
+          className={showVideoPreview && !isDeviceTrack ? 'w-full aspect-video bg-black' : 'w-[200px] h-[200px]'}
+        />
+      </div>
+
+      {/* DECK A: MOTOR NATIVO A (ÁUDIO LOCAL DO DISPOSITIVO / PENDRIVE) */}
       <audio
         ref={deckARef}
         preload="auto"
         playsInline
         onLoadedMetadata={(e) => {
-          console.log(`[PERF FRONTEND DECK A] onLoadedMetadata disparado. Duração: ${e.currentTarget.duration}s`);
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(Math.floor(d));
+          }
         }}
         onCanPlay={() => {
-          console.log('[PERF FRONTEND DECK A] onCanPlay disparado.');
-          if (activeDeckRef.current === 'A') {
-            setIsAudioBuffering(false);
-            if (isPlaying) {
-              deckARef.current?.play().catch(() => {});
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          setIsAudioBuffering(false);
+          if (isPlaying) {
+            deckARef.current?.play().catch(() => {});
           }
         }}
         onPlaying={() => {
-          console.log('[PERF FRONTEND DECK A] onPlaying disparado.');
-          if (activeDeckRef.current === 'A') {
-            setIsAudioBuffering(false);
-            setHasAudioStarted(true);
-            setIsPlaying(true);
-            onPlayStateChange?.(true);
-            consecutiveErrorsRef.current = 0;
-            requestWakeLock();
-            initWebAudioKeepAlive();
-            prepareNextTrack();
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          setIsAudioBuffering(false);
+          setHasAudioStarted(true);
+          setIsPlaying(true);
+          onPlayStateChange?.(true);
+          consecutiveErrorsRef.current = 0;
+          requestWakeLock();
+          initWebAudioKeepAlive();
         }}
         onPause={() => {
-          if (activeDeckRef.current === 'A' && !isTransitioningRef.current) {
-            onPlayStateChange?.(false);
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A' || isTransitioningRef.current) return;
+          onPlayStateChange?.(false);
         }}
         onTimeUpdate={(e) => {
-          if (activeDeckRef.current === 'A') {
-            const ct = e.currentTarget.currentTime;
-            setCurrentTime(Math.floor(ct));
-            if (ct > 0 && !hasAudioStarted) {
-              setHasAudioStarted(true);
-              setIsAudioBuffering(false);
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          const ct = e.currentTarget.currentTime;
+          setCurrentTime(Math.floor(ct));
+          if (ct > 0 && !hasAudioStarted) {
+            setHasAudioStarted(true);
+            setIsAudioBuffering(false);
           }
         }}
         onDurationChange={(e) => {
-          if (activeDeckRef.current === 'A') {
-            const d = e.currentTarget.duration;
-            if (d && !isNaN(d) && d > 0) {
-              setDuration(Math.floor(d));
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(Math.floor(d));
           }
         }}
         onWaiting={() => {
-          if (activeDeckRef.current === 'A') {
-            setIsAudioBuffering(true);
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          setIsAudioBuffering(true);
         }}
         onEnded={() => {
-          if (activeDeckRef.current === 'A') {
-            handleEnded();
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'A') return;
+          handleEnded();
         }}
-        onError={() => {
-          if (activeDeckRef.current === 'A') {
+        onError={(e) => {
+          if (engineModeRef.current === 'audio' && activeDeckRef.current === 'A' && e.currentTarget.getAttribute('src')) {
             handleEngineError();
           }
         }}
       />
 
-      {/* DECK B: MOTOR NATIVO B (CROSSFADE CONTÍNUO SEM CORTE DE SOM) */}
+      {/* DECK B: MOTOR NATIVO B (ÁUDIO LOCAL DO DISPOSITIVO / PENDRIVE) */}
       <audio
         ref={deckBRef}
         preload="auto"
         playsInline
         onLoadedMetadata={(e) => {
-          console.log(`[PERF FRONTEND DECK B] onLoadedMetadata disparado. Duração: ${e.currentTarget.duration}s`);
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(Math.floor(d));
+          }
         }}
         onCanPlay={() => {
-          console.log('[PERF FRONTEND DECK B] onCanPlay disparado.');
-          if (activeDeckRef.current === 'B') {
-            setIsAudioBuffering(false);
-            if (isPlaying) {
-              deckBRef.current?.play().catch(() => {});
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          setIsAudioBuffering(false);
+          if (isPlaying) {
+            deckBRef.current?.play().catch(() => {});
           }
         }}
         onPlaying={() => {
-          console.log('[PERF FRONTEND DECK B] onPlaying disparado.');
-          if (activeDeckRef.current === 'B') {
-            setIsAudioBuffering(false);
-            setHasAudioStarted(true);
-            setIsPlaying(true);
-            onPlayStateChange?.(true);
-            consecutiveErrorsRef.current = 0;
-            requestWakeLock();
-            initWebAudioKeepAlive();
-            prepareNextTrack();
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          setIsAudioBuffering(false);
+          setHasAudioStarted(true);
+          setIsPlaying(true);
+          onPlayStateChange?.(true);
+          consecutiveErrorsRef.current = 0;
+          requestWakeLock();
+          initWebAudioKeepAlive();
         }}
         onPause={() => {
-          if (activeDeckRef.current === 'B' && !isTransitioningRef.current) {
-            onPlayStateChange?.(false);
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B' || isTransitioningRef.current) return;
+          onPlayStateChange?.(false);
         }}
         onTimeUpdate={(e) => {
-          if (activeDeckRef.current === 'B') {
-            const ct = e.currentTarget.currentTime;
-            setCurrentTime(Math.floor(ct));
-            if (ct > 0 && !hasAudioStarted) {
-              setHasAudioStarted(true);
-              setIsAudioBuffering(false);
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          const ct = e.currentTarget.currentTime;
+          setCurrentTime(Math.floor(ct));
+          if (ct > 0 && !hasAudioStarted) {
+            setHasAudioStarted(true);
+            setIsAudioBuffering(false);
           }
         }}
         onDurationChange={(e) => {
-          if (activeDeckRef.current === 'B') {
-            const d = e.currentTarget.duration;
-            if (d && !isNaN(d) && d > 0) {
-              setDuration(Math.floor(d));
-            }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(Math.floor(d));
           }
         }}
         onWaiting={() => {
-          if (activeDeckRef.current === 'B') {
-            setIsAudioBuffering(true);
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          setIsAudioBuffering(true);
         }}
         onEnded={() => {
-          if (activeDeckRef.current === 'B') {
-            handleEnded();
-          }
+          if (engineModeRef.current !== 'audio' || activeDeckRef.current !== 'B') return;
+          handleEnded();
         }}
-        onError={() => {
-          if (activeDeckRef.current === 'B') {
+        onError={(e) => {
+          if (engineModeRef.current === 'audio' && activeDeckRef.current === 'B' && e.currentTarget.getAttribute('src')) {
             handleEngineError();
           }
         }}
       />
-
-      {/* MODAL DE DOWNLOAD DIRETO DE MP3 COMPLETO (SEM 30s) */}
-      {showDownloadModal && (
-        <DownloadFullTrackModal
-          track={{
-            title: activeTrack.title,
-            artist: activeTrack.artist,
-            album: activeTrack.album,
-            artwork: activeTrack.artwork,
-            durationSeconds: duration,
-            youtubeId: resolvedVideoId || undefined,
-            previewUrl: activeTrack.previewUrl
-          }}
-          onClose={() => setShowDownloadModal(false)}
-          onAddToLocalRepair={onAddToLocalRepair}
-        />
-      )}
-
-      {/* MODAL DE INFORMAÇÕES COMPLETAS DA MÚSICA E ARTISTA AO CLICAR NA CAPA */}
-      {showTrackInfoModal && (
-        <TrackArtistInfoModal
-          track={currentTrack}
-          currentTime={currentTime}
-          duration={duration}
-          onClose={() => setShowTrackInfoModal(false)}
-          onSearchArtist={onSearchArtist}
-          onOpenDownloadModal={() => setShowDownloadModal(true)}
-          onAddToQueue={(track) => {
-            // Adiciona à fila de reprodução
-            if (playlist && onTrackChange) {
-              showToast(`🎵 "${track.title}" adicionada à fila!`);
-            }
-          }}
-        />
-      )}
-
-      {/* MODAL DE KARAOKÊ E LETRAS SINCRONIZADAS EM TEMPO REAL */}
-      {showKaraokeModal && (
-        <KaraokeLyricsModal
-          track={activeTrack}
-          currentTime={currentTime}
-          duration={duration}
-          isPlaying={isPlaying}
-          onTogglePlay={togglePlay}
-          onSeek={handleSeek}
-          onNext={handleNext}
-          onPrev={handlePrev}
-          onClose={() => setShowKaraokeModal(false)}
-        />
-      )}
 
 
       {/* ========================================================= */}
@@ -1063,6 +1423,29 @@ export default function AudioFlixPlayer({
           {/* Aura ambiente suave colorida com blur no fundo */}
           <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-80 sm:w-[480px] h-80 sm:h-[480px] bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
 
+          {/* BANNER DE ERRO COM RETRY */}
+          {playerError && (
+            <div className="w-full max-w-lg mx-auto mb-3 bg-amber-950/90 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200 flex items-center justify-between gap-3 z-20 shadow-lg">
+              <div className="flex items-center gap-2 truncate">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="truncate">{playerError}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={handleRetry}
+                  className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg text-xs transition cursor-pointer shadow"
+                >
+                  Tentar novamente
+                </button>
+                <button
+                  onClick={() => { setPlayerError(null); handleNext(); }}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs transition cursor-pointer"
+                >
+                  Pular
+                </button>
+              </div>
+            </div>
+          )}
           {/* 1. CABEÇALHO SUPERIOR */}
           <div className="w-full max-w-lg mx-auto flex items-center justify-between z-10 shrink-0">
             {/* Botão [v] Minimizar para Rodapé */}
@@ -1108,6 +1491,29 @@ export default function AudioFlixPlayer({
             </div>
           </div>
 
+          {!isDeviceTrack && showDesktopModeTip && (
+            <div className="w-full max-w-md mx-auto mt-2.5 px-3 py-2 rounded-2xl bg-slate-900/90 border border-emerald-500/25 text-[11px] text-slate-300 flex items-start justify-between gap-2.5 z-10 shrink-0 shadow-sm">
+              <div className="flex items-start gap-2 min-w-0">
+                <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                <p className="leading-snug">
+                  <strong className="text-emerald-300">Tela desligada:</strong>{' '}
+                  {isAppleMobile
+                    ? 'no Safari, toque no ícone de página/AA e ative "Solicitar Site para Computador", ou use playlists Offline / Google Drive.'
+                    : 'no menu ⋮ do Chrome ative "Para computador", ou salve em Offline / Google Drive para tocar contínuo.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={dismissDesktopModeTip}
+                className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition shrink-0 cursor-pointer"
+                title="Dispensar dica"
+                aria-label="Dispensar dica"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* 2. ÁREA CENTRAL: CAPA DO ÁLBUM EM ALTA RESOLUÇÃO */}
           <div className="w-full max-w-md mx-auto flex flex-col items-center justify-center my-auto py-4 z-10 space-y-4 sm:space-y-6">
             
@@ -1134,7 +1540,7 @@ export default function AudioFlixPlayer({
               </div>
 
               {/* Sombra de reflexo sob a capa */}
-              <div className="absolute -bottom-3 left-6 right-6 h-4 bg-emerald-500/20 blur-xl rounded-full" />
+              <div className="absolute -bottom-3 left-6 right-6 h-4 bg-emerald-500/20 blur-xl rounded-full pointer-events-none" />
             </div>
 
             {/* Informações da Música: Título e Artista */}
@@ -1148,12 +1554,12 @@ export default function AudioFlixPlayer({
             </div>
 
             {/* 3. BARRA DE UTILITÁRIOS: DISCRETOS, SEM MOLDURA PESADA */}
-            <div className="flex items-center justify-around w-full max-w-sm mx-auto pt-1 px-1">
+            <div className="relative z-20 flex items-center justify-around w-full max-w-sm mx-auto pt-1 px-1">
               {/* Letra / Karaokê */}
               <button
                 type="button"
                 onClick={() => setShowKaraokeModal(true)}
-                className="flex flex-col items-center justify-center gap-1 p-1 text-slate-400 hover:text-emerald-400 transition cursor-pointer active:scale-95 group"
+                className="flex flex-col items-center justify-center gap-1 py-1.5 px-2 min-w-[44px] min-h-[44px] text-slate-400 hover:text-emerald-400 transition cursor-pointer active:scale-95 group touch-manipulation"
                 title="Abrir Letra & Karaokê Sincronizado"
               >
                 <Mic2 className="w-4 h-4 group-hover:scale-110 transition-transform text-slate-300 group-hover:text-emerald-400" />
@@ -1164,12 +1570,53 @@ export default function AudioFlixPlayer({
               <button
                 type="button"
                 onClick={() => setShowDownloadModal(true)}
-                className="flex flex-col items-center justify-center gap-1 p-1 text-slate-400 hover:text-emerald-400 transition cursor-pointer active:scale-95 group"
+                className="flex flex-col items-center justify-center gap-1 py-1.5 px-2 min-w-[44px] min-h-[44px] text-slate-400 hover:text-emerald-400 transition cursor-pointer active:scale-95 group touch-manipulation"
                 title="Baixar MP3 completo"
               >
                 <Download className="w-4 h-4 group-hover:scale-110 transition-transform text-slate-300 group-hover:text-emerald-400" />
                 <span className="text-[10px] font-semibold">Baixar</span>
               </button>
+
+              {/* Copiar Link do YouTube (1 clique) */}
+              {!isDeviceTrack && (
+                <button
+                  type="button"
+                  onClick={handleCopyYouTubeLink}
+                  disabled={isCopyingLink}
+                  className={`flex flex-col items-center justify-center gap-1 p-1 transition cursor-pointer active:scale-95 group disabled:opacity-60 ${
+                    copiedLink ? 'text-emerald-400' : 'text-slate-400 hover:text-emerald-400'
+                  }`}
+                  title="Copiar link oficial do YouTube"
+                >
+                  {isCopyingLink ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                  ) : copiedLink ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Link2 className="w-4 h-4 group-hover:scale-110 transition-transform text-slate-300 group-hover:text-emerald-400" />
+                  )}
+                  <span className="text-[10px] font-semibold">{copiedLink ? 'Copiado!' : 'Copiar link'}</span>
+                </button>
+              )}
+
+              {/* Mostrar / Ocultar Vídeo do YouTube */}
+              {!isDeviceTrack && (
+                <button
+                  type="button"
+                  onClick={() => setShowVideoPreview((prev) => !prev)}
+                  className={`flex flex-col items-center justify-center gap-1 p-1 transition cursor-pointer active:scale-95 group ${
+                    showVideoPreview ? 'text-emerald-400' : 'text-slate-400 hover:text-emerald-400'
+                  }`}
+                  title={showVideoPreview ? 'Ocultar vídeo' : 'Visualizar vídeo do YouTube'}
+                >
+                  {showVideoPreview ? (
+                    <VideoOff className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Video className="w-4 h-4 group-hover:scale-110 transition-transform text-slate-300 group-hover:text-emerald-400" />
+                  )}
+                  <span className="text-[10px] font-semibold">Vídeo</span>
+                </button>
+              )}
 
               {/* Amor / Favoritar */}
               <button
@@ -1335,7 +1782,28 @@ export default function AudioFlixPlayer({
       <div className="fixed bottom-0 left-0 right-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 shadow-2xl text-slate-100 transition-all duration-200">
         
         {/* BANNER DE TRANSIÇÃO SUAVE OU BUFFERING */}
-        {isTransitioning ? (
+        {playerError ? (
+          <div className="bg-gradient-to-r from-amber-950/95 via-rose-950/80 to-slate-950 border-b border-amber-500/40 px-3.5 py-1.5 text-xs text-amber-200 flex items-center justify-between gap-3 animate-in fade-in duration-200">
+            <div className="flex items-center gap-2 truncate">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">{playerError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={handleRetry}
+                className="px-2.5 py-0.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded text-[11px] transition shadow cursor-pointer"
+              >
+                Tentar novamente
+              </button>
+              <button
+                onClick={() => { setPlayerError(null); handleNext(); }}
+                className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition cursor-pointer"
+              >
+                Pular
+              </button>
+            </div>
+          </div>
+        ) : isTransitioning ? (
           <div className="bg-gradient-to-r from-emerald-950/95 via-slate-900 to-slate-950 border-b border-emerald-500/30 px-3.5 py-1 text-xs text-emerald-300 flex items-center justify-between animate-in fade-in duration-200">
             <div className="flex items-center gap-2 truncate">
               <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0 animate-pulse" />
@@ -1360,6 +1828,27 @@ export default function AudioFlixPlayer({
             </span>
           </div>
         ) : null}
+
+        {!isDeviceTrack && showDesktopModeTip && (
+          <div className="bg-slate-900/95 border-b border-slate-800/80 px-3 py-1.5 text-[11px] text-slate-300 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                {isAppleMobile
+                  ? 'Tela apagada: ative "Site para Computador" no Safari ou use Offline/Drive.'
+                  : 'Tela apagada: ative "Para computador" no menu ⋮ do Chrome ou use Offline/Drive.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissDesktopModeTip}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-semibold shrink-0 cursor-pointer"
+              title="Não mostrar novamente"
+            >
+              Ok
+            </button>
+          </div>
+        )}
 
         {/* Barra de Progresso Scrubbable no Topo da Dock */}
         <div className="relative group w-full h-2 cursor-pointer bg-slate-900 overflow-hidden">
@@ -1434,7 +1923,17 @@ export default function AudioFlixPlayer({
                 <span className="text-xs sm:text-sm font-bold text-white group-hover/info:text-emerald-400 truncate block transition-colors">
                   {activeTrack.title}
                 </span>
-                {isDeviceTrack ? (
+                {activeTrack.isOfflineSaved || activeTrack.offlineId || String(activeTrack.id || '').startsWith('offline_') ? (
+                  <span className="hidden xs:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">
+                    <ShieldCheck className="w-2.5 h-2.5" />
+                    <span>Offline</span>
+                  </span>
+                ) : activeTrack.driveFileId || String(activeTrack.id || '').startsWith('gdrive_') ? (
+                  <span className="hidden xs:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-sky-500/20 text-sky-300 border border-sky-500/40 shrink-0">
+                    <ShieldCheck className="w-2.5 h-2.5" />
+                    <span>Drive</span>
+                  </span>
+                ) : isDeviceTrack ? (
                   <span className="hidden xs:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
                     <Disc3 className="w-2.5 h-2.5 animate-spin" />
                     <span>Local</span>
@@ -1442,7 +1941,7 @@ export default function AudioFlixPlayer({
                 ) : (
                   <span className="hidden xs:inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                     <ShieldCheck className="w-2.5 h-2.5" />
-                    <span>Áudio 100%</span>
+                    <span>YouTube</span>
                   </span>
                 )}
               </div>
@@ -1588,6 +2087,46 @@ export default function AudioFlixPlayer({
               )}
             </button>
 
+            {/* Alternar Visualizador de Vídeo do YouTube */}
+            {!isDeviceTrack && (
+              <button
+                type="button"
+                onClick={() => setShowVideoPreview((prev) => !prev)}
+                className={`p-1.5 rounded-lg transition cursor-pointer ${
+                  showVideoPreview
+                    ? 'text-emerald-400 bg-emerald-500/15 border border-emerald-500/30'
+                    : 'text-slate-400 hover:text-emerald-400 hover:bg-slate-800'
+                }`}
+                title={showVideoPreview ? 'Ocultar vídeo (áudio continua)' : 'Ver vídeo no player do YouTube'}
+              >
+                {showVideoPreview ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
+              </button>
+            )}
+
+            {/* Copiar Link do YouTube (1 clique) */}
+            {!isDeviceTrack && (
+              <button
+                type="button"
+                onClick={handleCopyYouTubeLink}
+                disabled={isCopyingLink}
+                className={`px-2 py-1.5 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer border disabled:opacity-60 ${
+                  copiedLink
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+                    : 'bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-emerald-300 border-slate-700 hover:border-emerald-500/40'
+                }`}
+                title="Copiar link do YouTube desta música"
+              >
+                {isCopyingLink ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                ) : copiedLink ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Link2 className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+                <span className="hidden lg:inline">{copiedLink ? 'Copiado!' : 'Copiar link'}</span>
+              </button>
+            )}
+
             {/* Botão Baixar Música Completa MP3 */}
             <button
               onClick={() => setShowDownloadModal(true)}
@@ -1631,6 +2170,53 @@ export default function AudioFlixPlayer({
 
         </div>
       </div>
+      )}
+
+      {/* MODAIS DO PLAYER RENDERIZADOS ACIMA DA TELA EXPANDIDA */}
+      {showDownloadModal && (
+        <DownloadFullTrackModal
+          track={{
+            title: activeTrack.title,
+            artist: activeTrack.artist,
+            album: activeTrack.album,
+            artwork: activeTrack.artwork,
+            durationSeconds: duration,
+            youtubeId: resolvedVideoId || undefined,
+            previewUrl: activeTrack.previewUrl
+          }}
+          onClose={() => setShowDownloadModal(false)}
+          onAddToLocalRepair={onAddToLocalRepair}
+        />
+      )}
+
+      {showTrackInfoModal && (
+        <TrackArtistInfoModal
+          track={currentTrack}
+          currentTime={currentTime}
+          duration={duration}
+          onClose={() => setShowTrackInfoModal(false)}
+          onSearchArtist={onSearchArtist}
+          onOpenDownloadModal={() => setShowDownloadModal(true)}
+          onAddToQueue={(track) => {
+            if (playlist && onTrackChange) {
+              showToast(`🎵 "${track.title}" adicionada à fila!`);
+            }
+          }}
+        />
+      )}
+
+      {showKaraokeModal && (
+        <KaraokeLyricsModal
+          track={activeTrack}
+          currentTime={currentTime}
+          duration={duration}
+          isPlaying={isPlaying}
+          onTogglePlay={togglePlay}
+          onSeek={handleSeek}
+          onNext={handleNext}
+          onPrev={handlePrev}
+          onClose={() => setShowKaraokeModal(false)}
+        />
       )}
     </>
   );

@@ -87,7 +87,7 @@ function TrackLongPressTitle({
   return (
     <div
       {...longPressProps}
-      className="truncate cursor-pointer select-none group/title p-1 -m-1 rounded-lg hover:bg-slate-800/40 transition active:scale-[0.99]"
+      className="min-w-0 flex-1 cursor-pointer select-none group/title p-1 -m-1 rounded-lg hover:bg-slate-800/40 transition active:scale-[0.99]"
       title="Clique para tocar • Pressione e segure para adicionar à fila"
     >
       <span className="text-xs sm:text-sm font-semibold text-slate-200 group-hover/title:text-emerald-400 block truncate transition" title={title}>
@@ -1304,19 +1304,19 @@ export default function YouTubeMusicDownloader({
               return (
                 <div
                   key={track.id}
-                  className={`p-3.5 flex items-center justify-between gap-3 transition ${
+                  className={`p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 transition ${
                     isSelected ? 'hover:bg-slate-800/30' : 'opacity-40 bg-slate-950/40'
                   }`}
                 >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                     <input
                       type="checkbox"
                       checked={isSelected}
                       onChange={() => toggleAlbumTrackSelection(track.id)}
-                      className="rounded text-emerald-500 focus:ring-emerald-500/20 bg-slate-900 border-slate-700 cursor-pointer"
+                      className="rounded text-emerald-500 focus:ring-emerald-500/20 bg-slate-900 border-slate-700 cursor-pointer shrink-0"
                     />
 
-                    <span className="text-xs font-mono text-slate-500 w-6 text-right shrink-0">
+                    <span className="text-xs font-mono text-slate-500 w-5 sm:w-6 text-right shrink-0">
                       {track.trackNumber < 10 ? `0${track.trackNumber}` : track.trackNumber}
                     </span>
 
@@ -1344,8 +1344,8 @@ export default function YouTubeMusicDownloader({
                     />
                   </div>
 
-                  <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-                    <span className="text-xs font-mono text-slate-500 hidden sm:inline">
+                  <div className="flex items-center justify-end gap-2 sm:gap-3 shrink-0 pl-8 sm:pl-0">
+                    <span className="text-[11px] sm:text-xs font-mono text-slate-500 mr-auto sm:mr-0">
                       {formatSeconds(track.durationSeconds)}
                     </span>
 
@@ -1800,11 +1800,11 @@ export default function YouTubeMusicDownloader({
                     return (
                       <div
                         key={single.id}
-                        className={`p-3 bg-slate-950/70 border rounded-xl flex items-center justify-between gap-3 transition ${
+                        className={`p-3 bg-slate-950/70 border rounded-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 transition ${
                           isSelected ? 'border-purple-500/50 bg-slate-950/90' : 'border-slate-800 opacity-60'
                         }`}
                       >
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
                           <input
                             type="checkbox"
                             checked={isSelected}
@@ -1824,7 +1824,7 @@ export default function YouTubeMusicDownloader({
                             </div>
                           )}
 
-                          <div className="truncate">
+                          <div className="min-w-0 flex-1">
                             <span className="text-xs font-bold text-slate-200 block truncate" title={single.title}>
                               {single.title}
                             </span>
@@ -1844,7 +1844,7 @@ export default function YouTubeMusicDownloader({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center justify-end gap-1.5 shrink-0">
                           <button
                             onClick={() =>
                               toggleFavorite({
@@ -1952,9 +1952,9 @@ export default function YouTubeMusicDownloader({
                   {selectedArtist.topTracks.slice(0, 8).map((track) => (
                     <div
                       key={track.id}
-                      className="p-3 bg-slate-950/60 border border-slate-800 rounded-xl flex items-center justify-between gap-3 hover:border-slate-700 transition"
+                      className="p-3 bg-slate-950/60 border border-slate-800 rounded-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 hover:border-slate-700 transition"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         {track.artwork && track.artwork.trim() !== '' ? (
                           <img
                             src={track.artwork}
@@ -1966,7 +1966,7 @@ export default function YouTubeMusicDownloader({
                             <Music className="w-5 h-5" />
                           </div>
                         )}
-                        <div className="truncate">
+                        <div className="min-w-0 flex-1">
                           <span className="text-xs font-semibold text-slate-200 block truncate">
                             {track.title}
                           </span>
@@ -1976,7 +1976,7 @@ export default function YouTubeMusicDownloader({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center justify-end gap-1.5 shrink-0">
                         <button
                           onClick={() =>
                             toggleFavorite({
@@ -2379,9 +2379,9 @@ export default function YouTubeMusicDownloader({
                   return (
                     <div
                       key={song.id}
-                      className="p-3 flex items-center justify-between gap-3 hover:bg-slate-800/30 transition"
+                      className="p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 hover:bg-slate-800/30 transition"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
                         {song.artwork && song.artwork.trim() !== '' ? (
                           <img
                             src={song.artwork}
@@ -2422,8 +2422,8 @@ export default function YouTubeMusicDownloader({
                         />
                       </div>
 
-                      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                        <span className="text-xs font-mono text-slate-500 hidden sm:inline">
+                      <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 pl-14 sm:pl-0">
+                        <span className="text-[11px] sm:text-xs font-mono text-slate-500 mr-auto sm:mr-0">
                           {formatSeconds(song.durationSeconds)}
                         </span>
 
