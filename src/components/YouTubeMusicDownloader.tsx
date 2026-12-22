@@ -2148,8 +2148,26 @@ export default function YouTubeMusicDownloader({
                     className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden hover:border-slate-700 transition flex flex-col justify-between group"
                   >
                     <div>
-                      {/* Thumbnail com tempo de duração */}
-                      <div className="aspect-video relative overflow-hidden bg-slate-900 flex items-center justify-center">
+                      {/* Thumbnail clicável: funciona como play */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handlePlayTrack(
+                            {
+                              id: video.id,
+                              title: video.title,
+                              artist: video.author,
+                              artwork: video.image || video.thumbnail,
+                              durationSeconds: video.seconds,
+                              youtubeId: video.id
+                            },
+                            youtubeVideos
+                          )
+                        }
+                        className="aspect-video relative overflow-hidden bg-slate-900 flex items-center justify-center w-full cursor-pointer"
+                        title="Ouvir áudio completo no player"
+                        aria-label={`Ouvir ${video.title}`}
+                      >
                         {video.thumbnail && video.thumbnail.trim() !== '' ? (
                           <img
                             src={video.thumbnail}
@@ -2159,10 +2177,15 @@ export default function YouTubeMusicDownloader({
                         ) : (
                           <Youtube className="w-10 h-10 text-slate-700" />
                         )}
-                        <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/80 text-[11px] font-mono text-white font-semibold">
+                        <span className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover:bg-black/25 transition">
+                          <span className="w-12 h-12 rounded-full bg-black/55 text-white flex items-center justify-center opacity-90 group-hover:opacity-100 group-hover:scale-105 transition">
+                            <Play className="w-6 h-6 fill-current ml-0.5" />
+                          </span>
+                        </span>
+                        <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/80 text-[11px] font-mono text-white font-semibold">
                           {video.duration}
-                        </div>
-                      </div>
+                        </span>
+                      </button>
 
                       <div className="p-3.5 space-y-1">
                         <h4
