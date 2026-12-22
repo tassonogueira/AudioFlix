@@ -230,6 +230,11 @@ export default function AudioFlixPlayer({
   useEffect(() => { displayedTrackRef.current = displayedTrack; }, [displayedTrack]);
   useEffect(() => { onPlayStateChangeRef.current = onPlayStateChange; }, [onPlayStateChange]);
 
+  // Pré-aquece a API do YouTube: sem isso a primeira música paga download+init do player.
+  useEffect(() => {
+    loadYouTubeIframeAPI().catch(() => {});
+  }, []);
+
   // Rastreia o índice atual caso a música tocando pertença à playlist principal
   useEffect(() => {
     if (!currentTrack || !playlist || playlist.length === 0) return;
@@ -759,6 +764,11 @@ export default function AudioFlixPlayer({
           : null;
 
       setResolvedVideoId(immediateId);
+
+      if (immediateId) {
+        loadYouTubeVideo(immediateId, seq);
+        return;
+      }
 
       resolveYouTubeVideoId(targetTrack).then((videoId) => {
         if (seq !== loadRequestSeqRef.current || engineModeRef.current !== 'youtube') return;
