@@ -193,7 +193,8 @@ function AudioFlixMain() {
   }, []);
 
   // Handler inteligente: se clicar na mesma música que já está tocando, alterna Play/Pause sem reiniciar nem duplicar
-  const handlePlayTrackRequest = useCallback((track: PlayerTrack, list?: PlayerTrack[]) => {
+  const handlePlayTrackRequest = useCallback((track: PlayerTrack, list?: PlayerTrack[], opts?: { updatePlaylistOnly?: boolean }) => {
+    if (opts?.updatePlaylistOnly) { if (list) setPlayerPlaylist(list); return; }
     if (activePlayerTrack && String(activePlayerTrack.id) === String(track.id)) {
       handleTogglePlayerPlay();
       return;

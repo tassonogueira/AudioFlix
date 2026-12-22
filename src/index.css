@@ -71,3 +71,12 @@
   animation: pulse-glow 6s ease-in-out infinite;
 }
 
+
+/* Mobile: escala legível sem zoom manual (21/12/2026) */
+@media (max-width: 640px) {
+  html { font-size: 17px; -webkit-text-size-adjust: 100%; }
+  body { overflow-x: hidden; }
+  input, select, textarea { font-size: 16px !important; }
+  button { min-height: 44px; }
+  button[title] { min-width: 44px; }
+}

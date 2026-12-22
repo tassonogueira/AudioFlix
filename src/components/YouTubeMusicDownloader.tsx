@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { buildRelatedQueue } from '../utils/relatedQueue';
 import {
   Search,
   Youtube,
@@ -154,7 +155,7 @@ export interface MusicTrack {
 export interface YouTubeMusicDownloaderProps {
   onAddTracksToQueue?: (tracks: Array<{ name: string; url?: string; blob?: Blob }>) => void;
   onSwitchToLocalWorkflow?: () => void;
-  onPlayFullTrack?: (track: PlayerTrack, playlist?: PlayerTrack[]) => void;
+  onPlayFullTrack?: (track: PlayerTrack, playlist?: PlayerTrack[], opts?: { updatePlaylistOnly?: boolean }) => void;
   onAddToQueue?: (track: PlayerTrack) => void;
   activePlayingTrackId?: string | number | null;
   isPlayingFullTrack?: boolean;
@@ -369,6 +370,30 @@ export default function YouTubeMusicDownloader({
         togglePlayPreview(streamPreview, track.id);
       }
     }
+  };
+
+  // Busca pelo nome: toca a escolhida e monta fila de relacionadas (sem versões dela)
+  const handlePlayFromSearch = (song: any) => {
+    const fallback = buildRelatedQueue(song, songsList);
+    handlePlayTrack(song, fallback);
+    const artist = (song.artist || '').trim();
+    if (!artist || !onPlayFullTrack) return;
+    fetch(`/api/music/search?q=${encodeURIComponent(artist)}&type=song`)
+      .then(r => r.json())
+      .then(data => {
+        const related = buildRelatedQueue(song, [...(data.results || []), ...songsList]);
+        if (related.length > 1) {
+          const formatted = related.map((item: any) => ({
+            id: item.id, title: item.title, artist: item.artist || item.author || 'Artista',
+            album: item.album, artwork: item.artwork || item.image || item.thumbnail,
+            durationSeconds: item.durationSeconds || item.seconds,
+            youtubeId: item.youtubeId || (typeof item.id === 'string' && item.id.length === 11 ? item.id : undefined),
+            previewUrl: item.previewUrl || undefined
+          }));
+          onPlayFullTrack(formatted[0] as any, formatted as any, { updatePlaylistOnly: true });
+        }
+      })
+      .catch(() => {});
   };
 
   // Alternar Faixa na Fila de Reprodução (Garante que se já estiver, remove da fila e retorna ao modo normal sem duplicatas)
@@ -2395,7 +2420,7 @@ export default function YouTubeMusicDownloader({
                         )}
 
                         <button
-                          onClick={() => handlePlayTrack(song, songsList)}
+                          onClick={() => handlePlayFromSearch(song)}
                           className={`w-7 h-7 rounded-full flex items-center justify-center transition shrink-0 cursor-pointer ${
                             (activePlayingTrackId === song.id || playingAudioId === song.id) && isPlayingFullTrack
                               ? 'bg-emerald-500 text-slate-950 shadow-md animate-pulse'
@@ -2416,7 +2441,7 @@ export default function YouTubeMusicDownloader({
                           track={song}
                           albumTitle={song.album}
                           albumArtwork={song.artwork}
-                          onPlay={() => handlePlayTrack(song, songsList)}
+                          onPlay={() => handlePlayFromSearch(song)}
                           addToQueue={() => handleQueueTrack(song)}
                           showToast={showToast}
                         />
