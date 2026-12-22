@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { buildRelatedQueue } from '../utils/relatedQueue';
+import { buildRelatedQueue, coreTitle } from '../utils/relatedQueue';
+import {
+  classifySearchIntent, isVersionTitle, orderArtists, orderAlbums, orderSongsForArtist,
+  orderSongsForSong, orderVideosForSong, SearchIntent
+} from '../utils/searchOrder';
 import {
   Search,
   Youtube,
@@ -197,6 +201,8 @@ export default function YouTubeMusicDownloader({
   const [artistsList, setArtistsList] = useState<MusicArtist[]>([]);
   const [albumsList, setAlbumsList] = useState<MusicAlbum[]>([]);
   const [songsList, setSongsList] = useState<MusicTrack[]>([]);
+  const [searchIntent, setSearchIntent] = useState<SearchIntent>('mixed');
+  const [searchedArtistName, setSearchedArtistName] = useState<string>('');
 
   // Visualização de Artista Selecionado
   const [selectedArtist, setSelectedArtist] = useState<{
@@ -495,10 +501,27 @@ export default function YouTubeMusicDownloader({
         albumsPromise
       ]);
 
-      setYoutubeVideos(ytRes.results || []);
-      setSongsList(songsRes.results || []);
-      setArtistsList(artistsRes.results || []);
-      setAlbumsList(albumsRes.results || []);
+      const rawArtists = artistsRes.results || [];
+      const rawSongs = songsRes.results || [];
+      const rawAlbums = albumsRes.results || [];
+      const rawVideos = ytRes.results || [];
+      const { intent, artistName, songQuery } = classifySearchIntent(term, rawArtists, rawSongs, rawAlbums);
+      setSearchIntent(intent);
+      setSearchedArtistName(artistName || '');
+      setArtistsList(orderArtists(term, rawArtists));
+      if (intent === 'artist') {
+        setAlbumsList(orderAlbums(artistName, rawAlbums));
+        setSongsList(orderSongsForArtist(artistName, rawSongs));
+        setYoutubeVideos(rawVideos);
+      } else if (intent === 'song') {
+        setSongsList(orderSongsForSong(songQuery || term, rawSongs));
+        setYoutubeVideos(orderVideosForSong(songQuery || term, rawVideos));
+        setAlbumsList(rawAlbums);
+      } else {
+        setSongsList(rawSongs);
+        setYoutubeVideos(rawVideos);
+        setAlbumsList(rawAlbums);
+      }
 
       // Se for um link direto de YouTube, seleciona a aba YouTube
       if (ytRes.isDirectLink) {
@@ -2006,10 +2029,10 @@ export default function YouTubeMusicDownloader({
 
       {/* SEÇÃO 4: ABAS E RESULTADOS DA PESQUISA */}
       {searchExecuted && !selectedAlbum && !selectedArtist && (
-        <div className="space-y-4">
+        <div className="flex flex-col gap-4">
           
           {/* Abas com Contadores */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-2 border-b border-slate-800">
+          <div style={{ order: 0 }} className="flex items-center gap-2 overflow-x-auto pb-2 border-b border-slate-800">
             {[
               { id: 'all', label: 'Tudo', count: youtubeVideos.length + artistsList.length + albumsList.length + songsList.length },
               { id: 'youtube', label: 'Faixas do YouTube', count: youtubeVideos.length, icon: Youtube },
@@ -2037,13 +2060,52 @@ export default function YouTubeMusicDownloader({
             ))}
           </div>
 
+
+          {/* MIX DO ARTISTA (busca por artista: oficial -> mix -> álbuns -> faixas) */}
+          {activeTab === 'all' && searchIntent === 'artist' && searchedArtistName && songsList.length > 0 && (
+            <div style={{ order: 2 }} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Radio className="w-4 h-4 text-emerald-400" />
+                <span>Mix de {searchedArtistName}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  const mixTracks = songsList.filter(song =>
+                    song.artist.toLowerCase() === searchedArtistName.toLowerCase());
+                  const queue = mixTracks.length ? mixTracks : songsList;
+                  handlePlayTrack(queue[0], queue);
+                }}
+                className="w-full text-left bg-slate-950/80 border border-slate-800 hover:border-emerald-500/60 rounded-xl overflow-hidden transition group cursor-pointer"
+                aria-label={`Tocar mix de ${searchedArtistName}`}
+              >
+                <div className="grid grid-cols-4">
+                  {songsList.slice(0, 4).map(song => (
+                    song.artwork
+                      ? <img key={song.id} src={song.artwork} alt="" className="aspect-square w-full object-cover" />
+                      : <div key={song.id} className="aspect-square bg-slate-800 flex items-center justify-center"><Music className="w-6 h-6 text-slate-600" /></div>
+                  ))}
+                </div>
+                <div className="p-4 flex items-center gap-3">
+                  <span className="w-11 h-11 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 group-hover:scale-105 transition">
+                    <Play className="w-5 h-5 fill-current ml-0.5" />
+                  </span>
+                  <span>
+                    <span className="block text-sm font-bold text-white">▶ MIX DO ARTISTA</span>
+                    <span className="block text-xs text-slate-400">Faixas de {searchedArtistName} em sequência, sem versões repetidas</span>
+                  </span>
+                </div>
+              </button>
+            </div>
+          )}
+
           {/* VÍDEOS DO YOUTUBE */}
           {(activeTab === 'all' || activeTab === 'youtube') && youtubeVideos.length > 0 && (
-            <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div style={{ order: searchIntent === 'song' ? 2 : 5 }} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Youtube className="w-4 h-4 text-red-500" />
-                  <span>Faixas do YouTube ({youtubeVideos.length} resultados)</span>
+                  <span>{searchIntent === 'song' ? 'Versões no YouTube' : 'Faixas do YouTube'} ({youtubeVideos.length} resultados)</span>
                 </h3>
                 <span className="text-xs text-slate-400">Clique para baixar ou ouvir áudio completo</span>
               </div>
@@ -2229,10 +2291,10 @@ export default function YouTubeMusicDownloader({
 
           {/* ARTISTAS ENCONTRADOS */}
           {(activeTab === 'all' || activeTab === 'artists') && artistsList.length > 0 && (
-            <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div style={{ order: searchIntent === 'artist' ? 1 : 3 }} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <User className="w-4 h-4 text-emerald-400" />
-                <span>Artistas ({artistsList.length} encontrados)</span>
+                <span>{searchIntent === 'artist' ? 'Artista oficial' : 'Artistas'} ({artistsList.length} encontrados)</span>
               </h3>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
@@ -2267,10 +2329,10 @@ export default function YouTubeMusicDownloader({
 
           {/* ÁLBUNS ENCONTRADOS */}
           {(activeTab === 'all' || activeTab === 'albums') && albumsList.length > 0 && (
-            <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div style={{ order: searchIntent === 'artist' ? 3 : 4 }} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Disc className="w-4 h-4 text-emerald-400" />
-                <span>Álbuns ({albumsList.length} encontrados)</span>
+                <span>{searchIntent === 'artist' ? 'Álbuns do artista' : 'Álbuns'} ({albumsList.length} encontrados)</span>
               </h3>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
@@ -2321,14 +2383,14 @@ export default function YouTubeMusicDownloader({
 
           {/* MÚSICAS ENCONTRADAS */}
           {(activeTab === 'all' || activeTab === 'songs') && songsList.length > 0 && (
-            <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div style={{ order: searchIntent === 'artist' ? 4 : 1 }} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Music className="w-4 h-4 text-emerald-400" />
-                <span>Músicas & Faixas Oficiais ({songsList.length} encontradas)</span>
+                <span>{searchIntent === 'song' ? 'Faixa oficial e versões' : searchIntent === 'artist' ? 'Faixas do artista' : 'Músicas & Faixas Oficiais'} ({songsList.length} encontradas)</span>
               </h3>
 
               <div className="divide-y divide-slate-800/60 border border-slate-800 rounded-xl bg-slate-950/50 overflow-hidden">
-                {songsList.map((song) => {
+                {songsList.map((song, songIndex) => {
                   const isPlaying = playingAudioId === song.id;
 
                   return (
@@ -2338,11 +2400,18 @@ export default function YouTubeMusicDownloader({
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         {song.artwork && song.artwork.trim() !== '' ? (
-                          <img
-                            src={song.artwork}
-                            alt={song.title}
-                            className="w-11 h-11 rounded-lg object-cover bg-slate-800 shrink-0"
-                          />
+                          <button type="button" onClick={() => handlePlayFromSearch(song)} className="shrink-0 cursor-pointer relative" aria-label={`Ouvir ${song.title}`} title="Ouvir">
+                            <img
+                              src={song.artwork}
+                              alt=""
+                              className="w-11 h-11 rounded-lg object-cover bg-slate-800"
+                            />
+                            {searchIntent === 'song' && (
+                              <span className={`absolute -top-1.5 -left-1.5 text-[8px] font-bold px-1.5 py-0.5 rounded-full ${songIndex === 0 ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-200'}`}>
+                                {songIndex === 0 ? (isVersionTitle(song.title) ? 'PRINCIPAL' : 'OFICIAL') : coreTitle(song.title, song.artist) === coreTitle(songsList[0].title, songsList[0].artist) ? 'VERSÃO' : 'RELAC.'}
+                              </span>
+                            )}
+                          </button>
                         ) : (
                           <div className="w-11 h-11 rounded-lg bg-slate-800 shrink-0 flex items-center justify-center text-slate-600">
                             <Music className="w-5 h-5" />
@@ -2364,7 +2433,6 @@ export default function YouTubeMusicDownloader({
                             <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                           )}
                         </button>
-
                         <TrackLongPressTitle
                           title={song.title}
                           artist={`${song.artist}${song.album ? ` • ${song.album}` : ''}`}
