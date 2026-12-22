@@ -2731,44 +2731,6 @@ function AudioFlixMain() {
 
       </main>
 
-      {/* 5. RODAPÉ RESPONSIVO E CENTRALIZADO */}
-      <footer className={`border-t border-slate-800/80 bg-slate-950/95 px-4 text-slate-400 ${
-        appMode === 'hub'
-          ? 'py-1 sm:py-1.5 mt-auto text-xs shrink-0'
-          : `py-6 mt-6 ${activePlayerTrack ? 'pb-28' : 'pb-8'}`
-      }`}>
-        <div className={`max-w-2xl mx-auto flex flex-col items-center justify-center text-center ${appMode === 'hub' ? 'gap-0.5' : 'gap-3'}`}>
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <span className="font-extrabold text-white text-sm sm:text-base tracking-tight">AudioFlix</span>
-            <span className="text-slate-600">•</span>
-            <span className="text-emerald-400 font-bold uppercase tracking-wider bg-emerald-500/10 px-2 py-0.2 rounded-full border border-emerald-500/20 text-[10px]">
-              by Tasso
-            </span>
-            <span className="text-slate-600">•</span>
-            <span className="text-[11px] text-slate-400">Central de Música em Alta Fidelidade</span>
-          </div>
-
-          {appMode !== 'hub' && (
-            <p className="text-xs text-slate-500 max-w-lg mx-auto leading-relaxed">
-              Áudio contínuo em segundo plano, transições suaves entre faixas sem cortes, sincronização em nuvem e suporte a reprodução com tela bloqueada.
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-400 pt-0.5">
-            <button
-              onClick={() => setIsTermsModalOpen(true)}
-              className="text-slate-400 hover:text-emerald-400 transition cursor-pointer underline text-[10px]"
-            >
-              Termos de Uso & Sincronização em Nuvem
-            </button>
-            <span className="text-slate-700">•</span>
-            <span className="text-slate-500 font-mono text-[10px]">
-              AudioFlix © 2026 • <span className="text-emerald-400 font-semibold">by Tasso</span>
-            </span>
-          </div>
-        </div>
-      </footer>
-
       {/* MODAL DE TERMOS DE USO E LOGIN COM CONTA YOUTUBE / GOOGLE */}
       <TermsAndLoginModal
         isOpen={isTermsModalOpen}

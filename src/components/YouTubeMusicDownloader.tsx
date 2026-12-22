@@ -1102,67 +1102,6 @@ export default function YouTubeMusicDownloader({
         </div>
       )}
 
-      {/* SEÇÃO DEDICADA DE BUSCA: CHIPS DE GÊNERO & SUGESTÕES QUANDO NENHUMA BUSCA FOI EXECUTADA */}
-      {!searchExecuted && !selectedAlbum && !selectedArtist && !isSearching && (
-        <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-5 sm:p-6 space-y-5 animate-in fade-in duration-200">
-          <div>
-            <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block mb-2.5">
-              Sugestões Rápidas de Pesquisa
-            </span>
-            <div className="flex flex-wrap gap-2">
-              {[
-                { label: '🔥 Top Hits', query: 'Top Hits 2024' },
-                { label: '🎸 Rock Clássico', query: 'Rock Clássicos' },
-                { label: '🤠 Sertanejo', query: 'Sertanejo Sucessos' },
-                { label: '📻 Flashback 80/90', query: 'Flashback Anos 80 90' },
-                { label: '⚡ Pop Internacional', query: 'Pop Internacional' },
-                { label: '🎧 Eletrônica', query: 'Eletrônica Melhores' },
-                { label: '🎷 MPB & Bossa Nova', query: 'MPB Clássicos' },
-                { label: '🎤 Hip Hop & Rap', query: 'Hip Hop Melhores' }
-              ].map((chip) => (
-                <button
-                  key={chip.label}
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery(chip.query);
-                    handleSearch(chip.query);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-slate-950/80 hover:bg-emerald-600/20 text-slate-300 hover:text-emerald-300 border border-slate-800 hover:border-emerald-500/40 text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
-                >
-                  <span>{chip.label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Histórico Recente de Artistas (se houver) */}
-          {artistHistory.length > 0 && (
-            <div className="pt-2 border-t border-slate-800/80">
-              <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block mb-2.5">
-                Artistas Pesquisados Recentemente
-              </span>
-              <div className="flex flex-wrap gap-2">
-                {artistHistory.slice(0, 8).map((art, idx) => (
-                  <button
-                    key={`${art.name}-${idx}`}
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery(art.name);
-                      handleSearch(art.name);
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-800 hover:border-slate-700 text-xs font-semibold transition flex items-center gap-2 cursor-pointer"
-                  >
-                    <User className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>{art.name}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-        </div>
-      )}
-
       {/* SEÇÃO 2: DETALHES DO ÁLBUM SELECIONADO (COM CAPA GRANDE E DOWNLOAD DO ZIP) */}
       {selectedAlbum && (
         <div className="bg-slate-900/90 border-2 border-emerald-500/40 rounded-2xl p-6 sm:p-8 space-y-6 shadow-xl animate-in fade-in duration-200">
