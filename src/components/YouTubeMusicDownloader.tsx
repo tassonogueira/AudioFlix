@@ -122,6 +122,7 @@ export interface MusicArtist {
   id: number;
   name: string;
   genre: string;
+  artwork?: string;
 }
 
 export interface MusicAlbum {
@@ -165,6 +166,24 @@ export interface YouTubeMusicDownloaderProps {
   isPlayingFullTrack?: boolean;
   onOpenDownloadModal?: (track: DownloadTrackInfo) => void;
   initialSearchQuery?: string;
+}
+
+
+export function artworkSrc(url?: string) {
+  if (!url) return '';
+  return /mzstatic\.com|ytimg\.com|googleusercontent\.com/.test(url) ? `/api/artwork?url=${encodeURIComponent(url)}` : url;
+}
+export function CoverImage({ src, alt='', className='', youtubeId }: { src?: string; alt?: string; className?: string; youtubeId?: string }) {
+  const candidates = [
+    artworkSrc(src),
+    src ? src.replace('600x600bb','300x300bb') : '',
+    src ? src.replace('600x600bb','100x100bb') : '',
+    youtubeId ? `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg` : '',
+  ].filter((v,i,a)=>v && a.indexOf(v)===i);
+  const [stage,setStage]=useState(0);
+  useEffect(()=>setStage(0),[src,youtubeId]);
+  if (!candidates.length || stage>=candidates.length) return <div className={`${className} bg-slate-800 flex items-center justify-center`}><Music className="w-6 h-6 text-slate-600" /></div>;
+  return <img src={candidates[stage]} alt={alt} loading="lazy" referrerPolicy="no-referrer" onError={()=>setStage(stage+1)} className={className} />;
 }
 
 export default function YouTubeMusicDownloader({
@@ -1491,11 +1510,7 @@ export default function YouTubeMusicDownloader({
                       <div className="flex gap-3.5">
                         <div className="w-24 h-24 rounded-lg overflow-hidden bg-slate-900 shrink-0 relative group-hover:scale-105 transition duration-300 border border-slate-800 flex items-center justify-center">
                           {album.artwork && album.artwork.trim() !== '' ? (
-                            <img
-                              src={album.artwork}
-                              alt={album.title}
-                              className="w-full h-full object-cover"
-                            />
+                            <CoverImage src={album.artwork} alt={album.title} className="w-full h-full object-cover" />
                           ) : (
                             <Disc className="w-10 h-10 text-slate-700" />
                           )}
@@ -1578,11 +1593,7 @@ export default function YouTubeMusicDownloader({
                       <div className="flex gap-3.5">
                         <div className="w-24 h-24 rounded-lg overflow-hidden bg-slate-900 shrink-0 relative group-hover:scale-105 transition duration-300 border border-slate-800 flex items-center justify-center">
                           {album.artwork && album.artwork.trim() !== '' ? (
-                            <img
-                              src={album.artwork}
-                              alt={album.title}
-                              className="w-full h-full object-cover"
-                            />
+                            <CoverImage src={album.artwork} alt={album.title} className="w-full h-full object-cover" />
                           ) : (
                             <Disc className="w-10 h-10 text-slate-700" />
                           )}
@@ -1664,11 +1675,7 @@ export default function YouTubeMusicDownloader({
                       <div className="flex gap-3.5">
                         <div className="w-24 h-24 rounded-lg overflow-hidden bg-slate-900 shrink-0 relative group-hover:scale-105 transition duration-300 border border-slate-800 flex items-center justify-center">
                           {album.artwork && album.artwork.trim() !== '' ? (
-                            <img
-                              src={album.artwork}
-                              alt={album.title}
-                              className="w-full h-full object-cover"
-                            />
+                            <CoverImage src={album.artwork} alt={album.title} className="w-full h-full object-cover" />
                           ) : (
                             <Disc className="w-10 h-10 text-slate-700" />
                           )}
@@ -2081,9 +2088,7 @@ export default function YouTubeMusicDownloader({
               >
                 <div className="grid grid-cols-4">
                   {songsList.slice(0, 4).map(song => (
-                    song.artwork
-                      ? <img key={song.id} src={song.artwork} alt="" className="aspect-square w-full object-cover" />
-                      : <div key={song.id} className="aspect-square bg-slate-800 flex items-center justify-center"><Music className="w-6 h-6 text-slate-600" /></div>
+                    <CoverImage key={song.id} src={song.artwork} youtubeId={song.youtubeId} className="aspect-square w-full object-cover" />
                   ))}
                 </div>
                 <div className="p-4 flex items-center gap-3">
@@ -2138,11 +2143,7 @@ export default function YouTubeMusicDownloader({
                         aria-label={`Ouvir ${video.title}`}
                       >
                         {video.thumbnail && video.thumbnail.trim() !== '' ? (
-                          <img
-                            src={video.thumbnail}
-                            alt={video.title}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                          />
+                          <CoverImage src={video.thumbnail} alt={video.title} youtubeId={video.id} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
                         ) : (
                           <Youtube className="w-10 h-10 text-slate-700" />
                         )}
@@ -2305,9 +2306,7 @@ export default function YouTubeMusicDownloader({
                     className="p-3.5 bg-slate-950/70 border border-slate-800 hover:border-emerald-500/60 rounded-xl cursor-pointer transition flex items-center justify-between gap-3 group"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-10 h-10 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0 font-bold text-sm">
-                        {artist.name.charAt(0)}
-                      </div>
+                      {artist.artwork ? <CoverImage src={artist.artwork} alt={artist.name} className="w-11 h-11 rounded-full object-cover shrink-0 border border-slate-700" /> : <div className="w-11 h-11 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0 font-bold text-sm">{artist.name.charAt(0)}</div>}
                       <div className="truncate">
                         <span className="text-xs font-bold text-slate-200 group-hover:text-emerald-400 transition block truncate">
                           {artist.name}
@@ -2345,11 +2344,7 @@ export default function YouTubeMusicDownloader({
                     <div className="space-y-2">
                       <div className="aspect-square rounded-lg overflow-hidden bg-slate-800 relative flex items-center justify-center">
                         {album.artwork && album.artwork.trim() !== '' ? (
-                          <img
-                            src={album.artwork}
-                            alt={album.title}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                          />
+                          <CoverImage src={album.artwork} alt={album.title} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
                         ) : (
                           <Disc className="w-12 h-12 text-slate-600" />
                         )}
@@ -2401,11 +2396,7 @@ export default function YouTubeMusicDownloader({
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         {song.artwork && song.artwork.trim() !== '' ? (
                           <button type="button" onClick={() => handlePlayFromSearch(song)} className="shrink-0 cursor-pointer relative" aria-label={`Ouvir ${song.title}`} title="Ouvir">
-                            <img
-                              src={song.artwork}
-                              alt=""
-                              className="w-11 h-11 rounded-lg object-cover bg-slate-800"
-                            />
+                            <CoverImage src={song.artwork} youtubeId={song.youtubeId} className="w-11 h-11 rounded-lg object-cover bg-slate-800" />
                             {searchIntent === 'song' && (
                               <span className={`absolute -top-1.5 -left-1.5 text-[8px] font-bold px-1.5 py-0.5 rounded-full ${songIndex === 0 ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-200'}`}>
                                 {songIndex === 0 ? (isVersionTitle(song.title) ? 'PRINCIPAL' : 'OFICIAL') : coreTitle(song.title, song.artist) === coreTitle(songsList[0].title, songsList[0].artist) ? 'VERSÃO' : 'RELAC.'}

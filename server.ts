@@ -1813,6 +1813,20 @@ app.delete('/api/youtube/cookies', (_req, res) => {
 
 // 3. Rota de Catálogo Musical Oficial (iTunes / Apple Music com country=BR e Categorização)
 // Busca Artistas, Álbuns, Músicas e Singles
+
+// Proxy de capas: evita hotlink/bloqueio de mzstatic/ytimg no navegador.
+app.get('/api/artwork', async (req,res)=>{
+  try{
+    const raw=String(req.query.url||''); const u=new URL(raw);
+    if(!/(^|\.)mzstatic\.com$|(^|\.)ytimg\.com$|(^|\.)googleusercontent\.com$/.test(u.hostname)) return res.status(400).end();
+    const r=await fetch(u.toString(),{headers:{'User-Agent':'Mozilla/5.0'}});
+    if(!r.ok) return res.status(r.status).end();
+    res.setHeader('Content-Type',r.headers.get('content-type')||'image/jpeg');
+    res.setHeader('Cache-Control','public, max-age=604800, immutable');
+    res.send(Buffer.from(await r.arrayBuffer()));
+  }catch{res.status(502).end();}
+});
+
 app.get('/api/music/search', async (req, res) => {
   try {
     const query = String(req.query.q || '').trim();
@@ -1829,8 +1843,22 @@ app.get('/api/music/search', async (req, res) => {
         id: a.artistId,
         name: a.artistName,
         genre: a.primaryGenreName || 'Música',
-        url: a.artistLinkUrl
+        url: a.artistLinkUrl,
+        artwork: ''
       }));
+      // iTunes não manda foto do artista: usa capa da faixa mais popular dele.
+      try {
+        const songResp = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&country=BR&limit=50`);
+        const songData = await songResp.json();
+        const byArtist = new Map<number,string>();
+        for (const song of songData.results || []) {
+          if (song.artistId && song.artworkUrl100 && !byArtist.has(song.artistId)) byArtist.set(song.artistId, song.artworkUrl100.replace('100x100bb','600x600bb'));
+        }
+        artists = artists.map((a:any)=>({...a, artwork: byArtist.get(a.id)||''}));
+        await Promise.all(artists.slice(0,5).filter((a:any)=>!a.artwork).map(async(a:any)=>{
+          try{const r=await fetch(`https://itunes.apple.com/lookup?id=${a.id}&entity=song&country=BR&limit=1`);const d=await r.json();const song=(d.results||[]).find((x:any)=>x.artworkUrl100);if(song)a.artwork=song.artworkUrl100.replace('100x100bb','600x600bb');}catch{}
+        }));
+      } catch {}
 
       // Se a busca for por Jorge & Mateus, garante que a dupla oficial esteja destacada no topo
       if (/jorge\s*(&|e)\s*mateus/i.test(query)) {
@@ -1838,7 +1866,8 @@ app.get('/api/music/search', async (req, res) => {
           id: 503554352,
           name: 'Jorge & Mateus',
           genre: 'Sertanejo',
-          url: 'https://music.apple.com/br/artist/jorge-mateus/503554352'
+          url: 'https://music.apple.com/br/artist/jorge-mateus/503554352',
+          artwork: artists.find((a:any)=>a.id===503554352)?.artwork || ''
         };
         artists = [jmOfficial, ...artists.filter((a: any) => a.id !== 503554352)];
       }
