@@ -5,6 +5,7 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { Readable, PassThrough } from 'stream';
 import { pipeline } from 'stream/promises';
+import { gzipSync } from 'zlib';
 import yts from 'yt-search';
 import JSZip from 'jszip';
 import {
@@ -753,14 +754,33 @@ app.get('/api/youtube/download', async (req, res) => {
     const ext = isVideo ? 'mp4' : 'mp3';
     const contentType = isVideo ? 'video/mp4' : 'audio/mpeg';
 
+    const inline = req.query.inline === '1';
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(safeFilename)}.${ext}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}.${ext}`
+      `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(safeFilename)}.${ext}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}.${ext}`
     );
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', size);
+    res.setHeader('Accept-Ranges', 'bytes');
 
-    const readStream = fs.createReadStream(filePath);
+    // Range: TV antiga costuma pedir o áudio em pedaços; sem isso ela trava.
+    let start = 0;
+    let end = size - 1;
+    const range = String(req.headers.range || '');
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (m && (m[1] || m[2])) {
+      if (m[1]) start = parseInt(m[1], 10);
+      if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
+      if (!m[1] && m[2]) { start = Math.max(0, size - parseInt(m[2], 10)); end = size - 1; }
+      if (start > end || start >= size) {
+        res.setHeader('Content-Range', `bytes */${size}`);
+        return res.status(416).end();
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+    }
+    res.setHeader('Content-Length', end - start + 1);
+
+    const readStream = fs.createReadStream(filePath, { start, end });
     readStream.pipe(res);
 
     const cleanup = () => {
@@ -2862,6 +2882,135 @@ app.post('/api/user/sync', (req, res) => {
     console.error('Erro na sincronização POST:', error);
     res.status(500).json({ error: 'Erro ao salvar dados na nuvem' });
   }
+});
+
+// ===== /tv — versão mínima pra TV antiga (ex.: AOC LE32S5970s 2019, Linux) =====
+// HTML renderizado no servidor, sem framework, sem imagens, sem JS obrigatório:
+// buscar e tocar funcionam só com links/formulário GET. Um script ES5 curtinho
+// no fim só adiciona diagnóstico e setas do controle (progressivo).
+function tvEsc(s: any): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function tvSend(req: express.Request, res: express.Response, title: string, body: string) {
+  const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<title>' + tvEsc(title) + '</title><style>'
+    + 'body{margin:0;background:#0b0b10;color:#f2f2f5;font-family:Arial,Helvetica,sans-serif}'
+    + '.w{max-width:1000px;margin:0 auto;padding:28px 36px}'
+    + 'h1{font-size:40px;margin:0 0 6px}h1 span{color:#e50914}'
+    + 'p{font-size:19px;color:#b9b9c4}'
+    + 'input{font-size:24px;padding:13px 15px;width:66%;border:2px solid #444;border-radius:8px;background:#17171f;color:#fff}'
+    + 'button{font-size:24px;padding:13px 24px;border:0;border-radius:8px;background:#e50914;color:#fff}'
+    + 'a.item{display:block;background:#17171f;color:#fff;text-decoration:none;border:2px solid #2a2a35;border-radius:10px;padding:15px 18px;margin:0 0 10px;font-size:23px}'
+    + 'a.item small{display:block;color:#a7a7b3;font-size:18px;margin-top:3px}'
+    + 'a:focus,button:focus,input:focus{outline:4px solid #fff;outline-offset:2px}'
+    + 'audio{width:100%;margin:14px 0}'
+    + '.diag{color:#777;font-size:15px;word-break:break-all}'
+    + 'a{color:#7dd3fc}'
+    + '</style></head><body><div class="w">'
+    + '<h1>Audio<span>Flix</span> TV</h1>'
+    + body
+    + '<p class="diag" id="diag">Servidor respondeu e montou esta página. '
+    + 'Se o texto abaixo não aparecer, o JavaScript da TV não rodou — mesmo assim buscar e tocar funcionam pelos links.</p>'
+    + '</div><script>'
+    + 'var d=document.getElementById("diag"),m="";'
+    + 'try{m=document.createElement("audio").canPlayType("audio/mpeg")||"nao"}catch(e){m="erro"}'
+    + 'd.innerHTML="Diagnostico: pagina do servidor OK, JavaScript antigo rodou, MP3: "+m+"<br>Navegador: "+navigator.userAgent;'
+    + 'document.onkeydown=function(e){e=e||window.event;var c=e.keyCode||e.which;'
+    + 'var n=document.querySelectorAll("a.item,input,button"),i=-1,j;'
+    + 'for(j=0;j<n.length;j++)if(n[j]===document.activeElement)i=j;'
+    + 'if(c===40&&i<n.length-1){n[i+1].focus();return false}'
+    + 'if(c===38&&i>0){n[i-1].focus();return false}'
+    + 'if(c===179||c===19){var a=document.getElementById("audio");if(a){if(a.paused)a.play();else a.pause()}return false}'
+    + '};'
+    + 'var f=document.querySelector("a.item")||document.getElementById("q");if(f)f.focus();'
+    + '</script></body></html>';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (accept.indexOf('gzip') >= 0) {
+    const gz = gzipSync(html);
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', gz.length);
+    return res.end(gz);
+  }
+  res.setHeader('Content-Length', Buffer.byteLength(html));
+  return res.end(html);
+}
+
+function tvForm(q: string): string {
+  return '<p>Versão leve pra TV antiga: buscar e tocar. Setas escolhem, OK toca.</p>'
+    + '<form method="get" action="/tv">'
+    + '<input id="q" name="q" type="text" value="' + tvEsc(q) + '" placeholder="Buscar música ou artista"> '
+    + '<button type="submit">Buscar</button></form>';
+}
+
+app.get('/tv', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  if (!q) return tvSend(req, res, 'AudioFlix TV', tvForm(''));
+  let items: any[] = [];
+  let erro = '';
+  try {
+    const resp = await fetch(
+      'https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&entity=song&country=BR&limit=25',
+      { signal: AbortSignal.timeout(8000) }
+    );
+    const data: any = await resp.json();
+    const seen = new Set<string>();
+    for (const s of data.results || []) {
+      const key = (String(s.trackName || '') + '|' + String(s.artistName || '')).toLowerCase();
+      if (!s.trackName || seen.has(key)) continue;
+      seen.add(key);
+      items.push(s);
+      if (items.length >= 12) break;
+    }
+  } catch (e: any) {
+    erro = 'Busca demorou ou falhou no servidor. Tenta de novo.';
+  }
+  let body = tvForm(q);
+  if (erro) body += '<p>' + tvEsc(erro) + '</p>';
+  else if (!items.length) body += '<p>Nada encontrado para "' + tvEsc(q) + '".</p>';
+  else {
+    body += '<p>' + items.length + ' resultados. OK numa música pra tocar:</p>';
+    for (const s of items) {
+      const href = '/tv/play?title=' + encodeURIComponent(s.trackName || '')
+        + '&artist=' + encodeURIComponent(s.artistName || '')
+        + '&q=' + encodeURIComponent(q);
+      body += '<a class="item" href="' + tvEsc(href) + '">' + tvEsc(s.trackName)
+        + '<small>' + tvEsc(s.artistName) + (s.collectionName ? ' — ' + tvEsc(s.collectionName) : '') + '</small></a>';
+    }
+  }
+  return tvSend(req, res, 'AudioFlix TV — ' + q, body);
+});
+
+app.get('/tv/play', (req, res) => {
+  const title = String(req.query.title || '').trim().slice(0, 160);
+  const artist = String(req.query.artist || '').trim().slice(0, 160);
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  const mode = String(req.query.mode || 'mp3');
+  if (!title) return tvSend(req, res, 'AudioFlix TV', tvForm(q) + '<p>Escolhe uma música na busca.</p>');
+  const params = '?title=' + encodeURIComponent(title) + '&artist=' + encodeURIComponent(artist);
+  // MP3 inline normalizado: formato que TV antiga decodifica. Stream é mais
+  // rápido pra começar, mas pode vir em webm que ela não toca — fica como opção.
+  const src = mode === 'stream'
+    ? '/api/music/stream-audio' + params
+    : '/api/music/download-full-track' + params + '&inline=1';
+  const outro = mode === 'stream'
+    ? '<a href="/tv/play' + tvEsc(params) + '&q=' + encodeURIComponent(q) + '">Não tocou? Tentar MP3 compatível</a>'
+    : '<a href="/tv/play' + tvEsc(params) + '&mode=stream&q=' + encodeURIComponent(q) + '">Demorou? Tentar stream rápido</a>';
+  const body = '<p>Tocando:</p><p style="font-size:28px;color:#fff"><b>' + tvEsc(title) + '</b>'
+    + (artist ? ' — ' + tvEsc(artist) : '') + '</p>'
+    + '<audio id="audio" controls autoplay preload="auto" src="' + tvEsc(src) + '"></audio>'
+    + '<p>Se não começar sozinho, aperta OK/play. Volume é no controle da TV. '
+    + 'O MP3 pode levar um pouco pra preparar na primeira vez.</p>'
+    + '<p>' + outro + '</p>'
+    + '<p><a href="/tv?q=' + encodeURIComponent(q || artist || title) + '">Voltar pra busca</a></p>'
+    + tvForm(q);
+  return tvSend(req, res, 'AudioFlix TV — ' + title, body);
 });
 
 // Health check e suporte automático a TWA / Digital Asset Links (APK Android em tela cheia)
