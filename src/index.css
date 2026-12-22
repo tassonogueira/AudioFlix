@@ -80,3 +80,6 @@
   button { min-height: 44px; }
   button[title] { min-width: 44px; }
 }
+
+/* TV/controle remoto: foco sempre visível */
+:focus-visible { outline: 3px solid #34d399 !important; outline-offset: 2px; border-radius: 8px; }

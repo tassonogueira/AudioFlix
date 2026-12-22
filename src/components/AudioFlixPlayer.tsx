@@ -93,16 +93,9 @@ export default function AudioFlixPlayer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(currentTrack.durationSeconds || 180);
   const [resolvedVideoId, setResolvedVideoId] = useState<string | null>(currentTrack.youtubeId || null);
-  const [volume, setVolume] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem('audioflix_volume');
-      if (saved !== null) {
-        const parsed = Number(saved);
-        if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) return parsed;
-      }
-    } catch {}
-    return 85;
-  });
+  // App sempre em 100%: quem controla o volume final é o aparelho/TV.
+  // A normalização interna nivela as faixas; o slider fica só como ajuste fino/mudo.
+  const [volume, setVolume] = useState<number>(100);
 
   useEffect(() => {
     try {
@@ -217,6 +210,10 @@ export default function AudioFlixPlayer({
   const isDeviceTrack = isTrackDeviceAudio(activeTrack);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const deckSourcesRef = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
+  const normGainRef = useRef<GainNode | null>(null);
+  const normAnalyserRef = useRef<AnalyserNode | null>(null);
+  const autoGainRef = useRef<number>(1);
   const wakeLockRef = useRef<any>(null);
   const lastPlaylistIndexRef = useRef<number>(-1);
   const transitionToTrackRef = useRef<(t: PlayerTrack, forceReload?: boolean) => void>(() => {});
@@ -226,6 +223,24 @@ export default function AudioFlixPlayer({
   const onPlayStateChangeRef = useRef(onPlayStateChange);
 
   useEffect(() => { volumeRef.current = volume; }, [volume]);
+  // Ganho automático lento: mira RMS ~-16 dBFS, clamp 0.35x–2.5x (só áudio local;
+  // YouTube incorporado não permite processar o áudio — lá vale volume 100 + normalização do próprio YouTube).
+  useEffect(() => {
+    const buf = new Float32Array(2048);
+    const id = window.setInterval(() => {
+      const an = normAnalyserRef.current, g = normGainRef.current, ctx = audioCtxRef.current;
+      if (!an || !g || !ctx || engineModeRef.current !== 'audio') return;
+      an.getFloatTimeDomainData(buf);
+      let sum = 0; for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
+      const rms = Math.sqrt(sum/buf.length);
+      if (rms < 0.003) return; // silêncio/intro: não perseguir
+      const target = 0.16;
+      const desired = Math.min(2.5, Math.max(0.35, autoGainRef.current * (target/Math.max(rms,0.001))));
+      autoGainRef.current += (desired-autoGainRef.current)*0.15;
+      g.gain.setTargetAtTime(autoGainRef.current, ctx.currentTime, 0.4);
+    }, 700);
+    return () => window.clearInterval(id);
+  }, []);
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
   useEffect(() => { displayedTrackRef.current = displayedTrack; }, [displayedTrack]);
   useEffect(() => { onPlayStateChangeRef.current = onPlayStateChange; }, [onPlayStateChange]);
@@ -283,9 +298,28 @@ export default function AudioFlixPlayer({
       if (!audioCtxRef.current) {
         audioCtxRef.current = new AudioCtxClass();
       }
-      if (audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume();
+      const ctx = audioCtxRef.current;
+      if (!normGainRef.current) {
+        // Cadeia de normalização p/ áudio local: compressor/limiter + ganho automático.
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -18; comp.knee.value = 12; comp.ratio.value = 8;
+        comp.attack.value = 0.003; comp.release.value = 0.25;
+        const gain = ctx.createGain(); gain.gain.value = 1;
+        const analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
+        comp.connect(gain); gain.connect(analyser); analyser.connect(ctx.destination);
+        normGainRef.current = gain; normAnalyserRef.current = analyser;
+        (normGainRef as any).comp = comp;
       }
+      [deckARef.current, deckBRef.current].forEach((deck) => {
+        if (deck && !deckSourcesRef.current.has(deck)) {
+          try {
+            const src = ctx.createMediaElementSource(deck);
+            src.connect((normGainRef as any).comp);
+            deckSourcesRef.current.add(deck);
+          } catch {}
+        }
+      });
+      if (ctx.state === 'suspended') ctx.resume();
     } catch (err) {
       console.warn('Web Audio Keep-Alive aviso:', err);
     }
@@ -865,6 +899,7 @@ export default function AudioFlixPlayer({
 
     const playResolvedUrl = (srcUrl: string) => {
       if (seq !== loadRequestSeqRef.current || engineModeRef.current !== 'audio' || !nextDeck) return;
+      autoGainRef.current = 1; if (normGainRef.current && audioCtxRef.current) normGainRef.current.gain.setTargetAtTime(1, audioCtxRef.current.currentTime, 0.1);
       nextDeck.currentTime = 0;
       nextDeck.volume = targetVolume;
       nextDeck.src = srcUrl;
@@ -1023,6 +1058,51 @@ export default function AudioFlixPlayer({
     }
   }, [volume, isMuted, getActiveAudio, getInactiveAudio]);
 
+  // Controle remoto TV / teclado: mídia, setas p/ navegar foco, Enter seleciona
+  useEffect(() => {
+    const focusables = () => Array.from(document.querySelectorAll<HTMLElement>('button:not([disabled]),a[href],input:not([disabled]),select,textarea,[tabindex]:not([tabindex="-1"])')).filter(el => el.offsetParent !== null);
+    const moveFocus = (dir: string) => {
+      const els = focusables(); if (!els.length) return;
+      const cur = document.activeElement as HTMLElement;
+      const idx = els.indexOf(cur);
+      if (idx === -1) { els[0].focus(); return; }
+      const r = cur.getBoundingClientRect(); const cx=r.left+r.width/2, cy=r.top+r.height/2;
+      let best: HTMLElement|null=null, bestScore=Infinity;
+      for (const el of els) { if (el===cur) continue; const b=el.getBoundingClientRect(); const dx=(b.left+b.width/2)-cx, dy=(b.top+b.height/2)-cy;
+        const ok = dir==='ArrowRight'?dx>4:dir==='ArrowLeft'?dx<-4:dir==='ArrowDown'?dy>4:dy<-4; if(!ok) continue;
+        const score=(dir==='ArrowRight'||dir==='ArrowLeft')?Math.abs(dx)+Math.abs(dy)*3:Math.abs(dy)+Math.abs(dx)*3;
+        if(score<bestScore){bestScore=score;best=el;} }
+      (best||els[(idx+1)%els.length]).focus();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      const typing = t && (t.tagName==='INPUT' && (t as HTMLInputElement).type!=='range' || t.tagName==='TEXTAREA' || t.isContentEditable);
+      if (typing && !e.key.startsWith('Media')) return;
+      switch(e.key){
+        case 'MediaPlayPause': case 'MediaPlay': case 'MediaPause': e.preventDefault(); togglePlay(); break;
+        case 'MediaTrackNext': case 'ChannelUp': e.preventDefault(); handleNext(); break;
+        case 'MediaTrackPrevious': case 'ChannelDown': e.preventDefault(); handlePrev(); break;
+        case 'MediaStop': e.preventDefault(); if(isPlaying) togglePlay(); break;
+        case 'MediaFastForward': e.preventDefault(); handleSeek(currentTime+10); break;
+        case 'MediaRewind': e.preventDefault(); handleSeek(Math.max(0,currentTime-10)); break;
+        case 'VolumeUp': e.preventDefault(); setIsMuted(false); setVolume(v=>Math.min(100,v+5)); break;
+        case 'VolumeDown': e.preventDefault(); setVolume(v=>Math.max(0,v-5)); break;
+        case 'VolumeMute': e.preventDefault(); setIsMuted(m=>!m); break;
+        case 'ArrowUp': case 'ArrowDown': case 'ArrowLeft': case 'ArrowRight':
+          // Com foco em slider, setas ajustam o slider; senão navegam (TV)
+          if (t?.tagName==='INPUT' && (t as HTMLInputElement).type==='range') return;
+          e.preventDefault(); moveFocus(e.key); break;
+        case 'Enter':
+          if (t && (t.tagName==='BUTTON'||t.tagName==='A')) return; // clique nativo
+          e.preventDefault(); togglePlay(); break;
+        case ' ': if(!(t&&(t.tagName==='BUTTON'||t.tagName==='A'))){e.preventDefault();togglePlay();} break;
+        case 'Escape': case 'GoBack': case 'BrowserBack': setPlayerMode('footer'); setIsQueueOpen(false); break;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [togglePlay, handleNext, handlePrev, handleSeek, currentTime, isPlaying, setIsQueueOpen]);
+
   // Suporte Avançado à Media Session API (Reprodução Contínua em Segundo Plano e Tela Bloqueada)
   useEffect(() => {
     if ('mediaSession' in navigator && activeTrack) {
@@ -1064,6 +1144,7 @@ export default function AudioFlixPlayer({
         releaseWakeLock();
       });
 
+      try { navigator.mediaSession.setActionHandler('stop', () => { setIsPlaying(false); onPlayStateChange?.(false); try{ytPlayerRef.current?.pauseVideo();}catch{} getActiveAudio()?.pause(); }); } catch {}
       navigator.mediaSession.setActionHandler('previoustrack', () => {
         handlePrev();
       });

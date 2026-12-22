@@ -308,6 +308,27 @@ function extractCleanArtistAndSong(title: string, artist: string): { cleanArtist
   return { cleanArtist, cleanSong, queries: Array.from(queries) };
 }
 
+
+// Normalização de loudness (EBU R128): toda faixa baixada sai em -14 LUFS, teto -1.5 dBTP.
+// Assim volume 5 no aparelho soa igual de música pra música.
+const LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+async function normalizeDownloadedFile(filePath: string, isVideo: boolean, quality = '192'): Promise<void> {
+  try {
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).size < 100000) return;
+    const tmp = `${filePath}.loudnorm${isVideo ? '.mp4' : '.mp3'}`;
+    const args = isVideo
+      ? ['-y','-i',filePath,'-c:v','copy','-af',LOUDNORM_FILTER,'-c:a','aac','-ab',`${quality}k`,'-ar','44100',tmp]
+      : ['-y','-i',filePath,'-vn','-af',LOUDNORM_FILTER,'-c:a','libmp3lame','-ab',`${quality}k`,'-ar','44100',tmp];
+    await execFilePromise('ffmpeg', args, { timeout: 90000 });
+    if (fs.existsSync(tmp) && fs.statSync(tmp).size > 100000) {
+      fs.renameSync(tmp, filePath);
+      console.log(`[Loudnorm] Faixa nivelada em -14 LUFS: ${path.basename(filePath)}`);
+    } else { try{fs.unlinkSync(tmp);}catch{} }
+  } catch (err:any) {
+    console.warn('[Loudnorm] Falha ao nivelar, mantendo original:', err.message);
+  }
+}
+
 async function runDownloadAttempt(
   args: string[],
   target: string,
@@ -524,7 +545,7 @@ async function downloadFullTrackAsMp3(
     .replace(/\s+/g, ' ')
     .trim() || `musica_${Date.now()}`;
 
-  const cacheKey = getCacheKey(cleanArtist, cleanSong, `${videoId || ''}_${quality}_${isVideo ? 'vid' : 'aud'}`);
+  const cacheKey = getCacheKey(cleanArtist, cleanSong, `${videoId || ''}_${quality}_${isVideo ? 'vid' : 'aud'}_loud14`);
   const cachedFilePath = path.join(CACHE_DIR, `${cacheKey}.${ext}`);
 
   // 1. Verifica se já existe em cache local (MP3/MP4 ou converte M4A/WEBM do streaming)
@@ -546,7 +567,7 @@ async function downloadFullTrackAsMp3(
         if (fs.existsSync(srcPath) && fs.statSync(srcPath).size > 200000) {
           try {
             const tempMp3 = `/tmp/conv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.mp3`;
-            await execFilePromise('ffmpeg', ['-y', '-i', srcPath, '-vn', '-ab', `${quality}k`, '-ar', '44100', tempMp3], { timeout: 30000 });
+            await execFilePromise('ffmpeg', ['-y', '-i', srcPath, '-vn', '-af', LOUDNORM_FILTER, '-ab', `${quality}k`, '-ar', '44100', tempMp3], { timeout: 90000 });
             if (fs.existsSync(tempMp3) && fs.statSync(tempMp3).size > 150000) {
               try { fs.copyFileSync(tempMp3, cachedFilePath); } catch {}
               return { filePath: tempMp3, safeFilename, size: fs.statSync(tempMp3).size, isVideo: false };
@@ -604,7 +625,7 @@ async function downloadFullTrackAsMp3(
     if (ok && fs.existsSync(finalFile)) {
       const stat = fs.statSync(finalFile);
       console.log(`[YouTube Engine] Sucesso com YouTube Direct yt-dlp! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-      try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+      await normalizeDownloadedFile(finalFile, isVideo, quality); try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
       return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
     }
   }
@@ -639,7 +660,7 @@ async function downloadFullTrackAsMp3(
       if (ok && fs.existsSync(finalFile)) {
         const stat = fs.statSync(finalFile);
         console.log(`[Audio Engine] Sucesso no download MP3 via SoundCloud! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-        try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+        await normalizeDownloadedFile(finalFile, isVideo, quality); try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
         return { filePath: finalFile, safeFilename, size: stat.size, isVideo: false };
       }
     }
@@ -662,7 +683,7 @@ async function downloadFullTrackAsMp3(
       const stat = fs.statSync(finalFile);
       if (stat.size > 100000) {
         console.log(`[YouTube Engine] Sucesso com API Backend (${resolvedYtId})! Tamanho: ${(stat.size / (1024 * 1024)).toFixed(2)} MB`);
-        try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+        await normalizeDownloadedFile(finalFile, isVideo, quality); try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
         return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
       }
     }
@@ -687,7 +708,7 @@ async function downloadFullTrackAsMp3(
         );
         if (ok && fs.existsSync(finalFile)) {
           const stat = fs.statSync(finalFile);
-          try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
+          await normalizeDownloadedFile(finalFile, isVideo, quality); try { fs.copyFileSync(finalFile, cachedFilePath); } catch {}
           return { filePath: finalFile, safeFilename, size: stat.size, isVideo };
         }
       }
