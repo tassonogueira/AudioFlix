@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AudioFlix TV</title>
+<style>
+  body{margin:0;background:#0b0b10;color:#f2f2f5;font-family:Arial,Helvetica,sans-serif}
+  .wrap{max-width:1100px;margin:0 auto;padding:32px 40px}
+  h1{font-size:42px;margin:0 0 4px}
+  h1 span{color:#e50914}
+  .sub{color:#a7a7b3;font-size:18px;margin:0 0 24px}
+  form{margin:0 0 20px}
+  input{font-size:24px;padding:14px 16px;width:68%;border:2px solid #333;border-radius:10px;background:#17171f;color:#fff}
+  button{font-size:24px;padding:14px 26px;border:0;border-radius:10px;background:#e50914;color:#fff;cursor:pointer}
+  input:focus,button:focus,.item:focus{outline:4px solid #fff;outline-offset:2px}
+  #status{color:#a7a7b3;font-size:18px;min-height:24px;margin:0 0 14px}
+  .item{display:block;width:100%;text-align:left;background:#17171f;color:#fff;border:2px solid #26262f;border-radius:12px;padding:12px 16px;margin:0 0 10px;cursor:pointer}
+  .item img{width:56px;height:56px;border-radius:8px;vertical-align:middle;margin-right:14px;background:#26262f}
+  .item b{font-size:22px}
+  .item small{display:block;color:#a7a7b3;font-size:17px;margin:2px 0 0 74px}
+  #player{margin-top:22px;background:#17171f;border:2px solid #26262f;border-radius:12px;padding:16px}
+  #now{font-size:22px;margin:0 0 10px}
+  audio{width:100%}
+  .diag{color:#6f6f7c;font-size:14px;margin-top:18px;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Audio<span>Flix</span> TV</h1>
+  <p class="sub">Versão leve pra TV antiga: buscar e tocar, só isso. Setas escolhem, OK toca.</p>
+  <form id="f">
+    <input id="q" type="text" placeholder="Buscar música ou artista" autocomplete="off">
+    <button type="submit">Buscar</button>
+  </form>
+  <p id="status">Pronto.</p>
+  <div id="list"></div>
+  <div id="player" style="display:none">
+    <p id="now"></p>
+    <audio id="audio" controls></audio>
+  </div>
+  <p class="diag" id="diag"></p>
+</div>
+<script>
+// JavaScript antigo de propósito (ES5): sem fetch, sem módulos, sem framework.
+// É isso que dá chance de abrir no navegador fechado de TV antiga.
+var API = ''; // mesmo servidor do AudioFlix quando publicado em /tv
+var items = [];
+
+function el(id){ return document.getElementById(id); }
+function setStatus(t){ el('status').innerHTML = t; }
+function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+function search(q){
+  setStatus('Buscando...');
+  var xhr = new XMLHttpRequest();
+  xhr.open('GET', API + '/api/music/search?type=song&q=' + encodeURIComponent(q), true);
+  xhr.onreadystatechange = function(){
+    if (xhr.readyState !== 4) return;
+    if (xhr.status !== 200){ setStatus('Busca falhou (' + xhr.status + '). Tenta de novo.'); return; }
+    var data;
+    try { data = JSON.parse(xhr.responseText); } catch(e){ setStatus('Resposta inválida do servidor.'); return; }
+    items = (data.results || []).slice(0, 20);
+    render();
+  };
+  xhr.onerror = function(){ setStatus('Sem conexão com o servidor.'); };
+  xhr.send();
+}
+
+function render(){
+  var html = '';
+  for (var i = 0; i < items.length; i++){
+    var s = items[i];
+    var art = (s.artwork || '').replace('600x600bb', '100x100bb');
+    html += '<button type="button" class="item" data-i="' + i + '">'
+      + (art ? '<img src="' + esc(art) + '" alt="">' : '')
+      + '<b>' + esc(s.title) + '</b>'
+      + '<small>' + esc(s.artist) + (s.album ? ' — ' + esc(s.album) : '') + '</small>'
+      + '</button>';
+  }
+  el('list').innerHTML = html || '<p>Nada encontrado.</p>';
+  setStatus(items.length ? items.length + ' resultados. Setas + OK pra tocar.' : 'Nada encontrado.');
+  var nodes = el('list').getElementsByTagName('button');
+  for (var j = 0; j < nodes.length; j++){
+    nodes[j].onclick = (function(idx){ return function(){ play(idx); }; })(j);
+  }
+  if (nodes.length) nodes[0].focus();
+}
+
+function play(i){
+  var s = items[i];
+  if (!s) return;
+  el('player').style.display = 'block';
+  el('now').innerHTML = 'Tocando: <b>' + esc(s.title) + '</b> — ' + esc(s.artist);
+  var audio = el('audio');
+  var q = '?title=' + encodeURIComponent(s.title) + '&artist=' + encodeURIComponent(s.artist);
+  // 1ª tentativa: stream rápido. Se a TV não decodificar (ex.: webm),
+  // cai pro MP3 normalizado, que TV antiga costuma tocar.
+  audio.onerror = function(){
+    if (audio.getAttribute('data-fallback')){ setStatus('Não tocou nesta TV. Me manda o modelo dela.'); return; }
+    audio.setAttribute('data-fallback', '1');
+    setStatus('Formato do stream não rolou; tentando MP3...');
+    audio.src = API + '/api/music/download-full-track' + q;
+    audio.play();
+  };
+  audio.removeAttribute('data-fallback');
+  audio.src = API + '/api/music/stream-audio' + q;
+  audio.volume = 1; // app no máximo; volume é do controle da TV
+  var p = audio.play();
+  if (p && p.catch) p.catch(function(){ setStatus('Aperta OK/play pra tocar.'); });
+}
+
+el('f').onsubmit = function(e){
+  if (e && e.preventDefault) e.preventDefault();
+  var q = el('q').value.replace(/^\s+|\s+$/g, '');
+  if (q) search(q);
+  return false;
+};
+
+// Controle remoto: setas navegam, OK/Enter toca, play/pause e voltar.
+document.onkeydown = function(e){
+  e = e || window.event;
+  var code = e.keyCode || e.which;
+  var nodes = el('list').getElementsByTagName('button');
+  var idx = -1;
+  for (var i = 0; i < nodes.length; i++) if (nodes[i] === document.activeElement) idx = i;
+  if (code === 40 && idx < nodes.length - 1){ nodes[idx + 1].focus(); return false; } // baixo
+  if (code === 38 && idx > 0){ nodes[idx - 1].focus(); return false; }               // cima
+  if (code === 179 || code === 19){ // play/pause do controle
+    var a = el('audio');
+    if (a.paused) a.play(); else a.pause();
+    return false;
+  }
+  if (code === 461 || code === 10009 || code === 8){ // voltar (LG/Samsung/geral)
+    el('q').focus();
+    return false;
+  }
+};
+
+// Diagnóstico: se esta linha aparecer na TV, HTML+JS básico funcionam.
+var canMp3 = '';
+try { canMp3 = document.createElement('audio').canPlayType('audio/mpeg') || 'não'; } catch(e){ canMp3 = 'erro'; }
+el('diag').innerHTML = 'Teste da TV: página leve carregou, JavaScript antigo rodou, áudio MP3: ' + esc(canMp3)
+  + '<br>Navegador: ' + esc(navigator.userAgent);
+el('q').focus();
+</script>
+</body>
+</html>
