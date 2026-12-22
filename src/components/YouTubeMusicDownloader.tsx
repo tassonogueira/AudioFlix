@@ -1160,38 +1160,6 @@ export default function YouTubeMusicDownloader({
             </div>
           )}
 
-          {/* Recursos em Destaque */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-slate-800/80">
-            <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-1">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                <Disc className="w-4 h-4" />
-                <span>Discografias em HD</span>
-              </div>
-              <p className="text-[11px] text-slate-400 leading-tight">
-                Álbuns de estúdio, DVDs ao vivo e singles com capas originais em alta resolução.
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-1">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                <Archive className="w-4 h-4" />
-                <span>Download em ZIP</span>
-              </div>
-              <p className="text-[11px] text-slate-400 leading-tight">
-                Baixe álbuns inteiros ou listas personalizadas com 1 clique organizados por pastas.
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-1">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                <Headphones className="w-4 h-4" />
-                <span>Áudio 100% Completo</span>
-              </div>
-              <p className="text-[11px] text-slate-400 leading-tight">
-                Sem cortes de 30 segundos, com reprodução em segundo plano contínua.
-              </p>
-            </div>
-          </div>
         </div>
       )}
 
