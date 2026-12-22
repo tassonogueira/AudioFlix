@@ -2936,7 +2936,7 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
     + 'a:focus,button:focus,input:focus{outline:5px solid #22c55e;outline-offset:3px;background:#1d2b1d!important}'
     + 'audio{width:100%;margin:14px 0}'
     + '.diag{color:#777;font-size:15px;word-break:break-all}'
-    + 'a{color:#7dd3fc}'
+    + 'a{color:#7dd3fc}img.capa{width:72px;height:72px;float:left;margin-right:16px;border-radius:8px}img.grande{width:220px;height:220px;border-radius:12px;float:left;margin:0 22px 14px 0}.ctl button{margin:0 8px 10px 0}'
     + '</style></head><body><div class="w">'
     + '<h1>Audio<span>Flix</span> TV</h1>'
     + body
@@ -3011,8 +3011,11 @@ app.get('/tv', async (req, res) => {
       const href = '/tv/play?title=' + encodeURIComponent(s.trackName || '')
         + '&artist=' + encodeURIComponent(s.artistName || '')
         + '&q=' + encodeURIComponent(q)
-        + (s.trackTimeMillis ? '&dur=' + Math.round(s.trackTimeMillis / 1000) : '');
-      body += '<a class="item" href="' + tvEsc(href) + '">' + tvEsc(s.trackName)
+        + (s.trackTimeMillis ? '&dur=' + Math.round(s.trackTimeMillis / 1000) : '')
+        + (s.artworkUrl100 ? '&img=' + encodeURIComponent(s.artworkUrl100) : '');
+      body += '<a class="item" href="' + tvEsc(href) + '">'
+        + (s.artworkUrl100 ? '<img class="capa" src="' + tvEsc(s.artworkUrl100) + '" alt="">' : '')
+        + tvEsc(s.trackName)
         + '<small>' + tvEsc(s.artistName) + (s.collectionName ? ' — ' + tvEsc(s.collectionName) : '') + '</small></a>';
     }
   }
@@ -3127,28 +3130,40 @@ app.get('/tv/play', async (req, res) => {
     for (const t of data.results || []) {
       const k = String(t.trackName || '').toLowerCase();
       if (!t.trackName || k === title.toLowerCase() || seen.has(k)) continue;
+      if (/ao vivo|cover|karaok|remix|ac[uú]stic|vers[aã]o|instrumental|playback/i.test(t.trackName)) continue;
       seen.add(k); proximas.push(t); if (proximas.length >= 8) break;
     }
   } catch {}
   const nextHref = proximas.length ? '/tv/play?title=' + encodeURIComponent(proximas[0].trackName || '')
     + '&artist=' + encodeURIComponent(proximas[0].artistName || '') + '&q=' + encodeURIComponent(q)
-    + (proximas[0].trackTimeMillis ? '&dur=' + Math.round(proximas[0].trackTimeMillis / 1000) : '') : '';
+    + (proximas[0].trackTimeMillis ? '&dur=' + Math.round(proximas[0].trackTimeMillis / 1000) : '')
+    + (proximas[0].artworkUrl100 ? '&img=' + encodeURIComponent(proximas[0].artworkUrl100) : '') : '';
   let fila = '';
   if (proximas.length) {
     fila = '<p>Próximas:</p>';
     proximas.forEach((t: any, i: number) => {
       const h = '/tv/play?title=' + encodeURIComponent(t.trackName || '') + '&artist=' + encodeURIComponent(t.artistName || '')
-        + '&q=' + encodeURIComponent(q) + (t.trackTimeMillis ? '&dur=' + Math.round(t.trackTimeMillis / 1000) : '');
-      fila += '<a class="item"' + (i === 0 ? ' id="next"' : '') + ' href="' + tvEsc(h) + '">' + tvEsc(t.trackName)
+        + '&q=' + encodeURIComponent(q) + (t.trackTimeMillis ? '&dur=' + Math.round(t.trackTimeMillis / 1000) : '')
+        + (t.artworkUrl100 ? '&img=' + encodeURIComponent(t.artworkUrl100) : '');
+      fila += '<a class="item"' + (i === 0 ? ' id="next"' : '') + ' href="' + tvEsc(h) + '">'
+        + (t.artworkUrl100 ? '<img class="capa" src="' + tvEsc(t.artworkUrl100) + '" alt="">' : '')
+        + tvEsc(t.trackName)
         + '<small>' + tvEsc(t.artistName) + '</small></a>';
     });
   }
-  const body = '<p>Tocando:</p><p style="font-size:28px;color:#fff"><b>' + tvEsc(title) + '</b>'
+  const img = String(req.query.img || '').slice(0, 300);
+  const capaGrande = /^https:\/\//.test(img) ? '<img class="grande" src="' + tvEsc(img.replace('100x100', '400x400')) + '" alt="">' : '';
+  const body = capaGrande + '<p>Tocando:</p><p style="font-size:28px;color:#fff"><b>' + tvEsc(title) + '</b>'
     + (artist ? ' — ' + tvEsc(artist) : '') + '</p>'
     + '<audio id="audio" controls autoplay preload="auto" data-dur="' + dur + '" src="' + tvEsc(src) + '"></audio>'
     + '<div style="height:14px;background:#2a2a35;border-radius:7px"><div id="bar" style="height:14px;width:0;background:#22c55e;border-radius:7px"></div></div>'
     + '<p id="time">0:00' + (dur ? ' / ' + Math.floor(dur / 60) + ':' + String(dur % 60).padStart(2, '0') : '') + '</p>'
-    + (nextHref ? '<p><a class="item" href="' + tvEsc(nextHref) + '">⏭ Próxima música</a></p>' : '')
+    + '<p class="ctl"><button type="button" onclick="history.back()">⏮ Anterior</button>'
+    + '<button type="button" onclick="var a=document.getElementById(\'audio\');a.currentTime=Math.max(0,a.currentTime-10)">⏪ -10s</button>'
+    + '<button type="button" onclick="var a=document.getElementById(\'audio\');if(a.paused)a.play();else a.pause()">⏯ Pausar/Tocar</button>'
+    + '<button type="button" onclick="var a=document.getElementById(\'audio\');a.currentTime=a.currentTime+10">⏩ +10s</button>'
+    + (nextHref ? '<button type="button" onclick="location.href=document.getElementById(\'next\').href">⏭ Próxima</button>' : '')
+    + '</p>'
     + fila
     + '<p>Se não começar sozinho, aperta OK/play. Volume é no controle da TV. '
     + 'Stream rápido: começa a tocar sem baixar a música inteira.</p>'
