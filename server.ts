@@ -2884,6 +2884,23 @@ app.post('/api/user/sync', (req, res) => {
   }
 });
 
+// /teste-tv — página mínima temporária: isola se a TV antiga alcança o Render.
+// Só texto, sem JS, sem imagem externa, sem CSS de arquivo. Se isto não abrir,
+// o problema é rede/HTTPS/navegador da TV, não a página /tv.
+app.get('/teste-tv', (_req, res) => {
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Teste TV</title></head>'
+    + '<body style="background:#000;color:#fff;font-family:Arial;text-align:center;padding-top:15%">'
+    + '<h1 style="font-size:64px">AudioFlix TV OK</h1>'
+    + '<p style="font-size:28px">Se voce esta lendo isto, a TV alcancou o servidor.</p>'
+    + '<p style="font-size:22px;color:#aaa">Hora do servidor: ' + new Date().toISOString() + '</p>'
+    + '<p style="font-size:24px"><a style="color:#7dd3fc" href="/tv">Abrir AudioFlix TV leve</a></p>'
+    + '</body></html>';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Length', Buffer.byteLength(html));
+  return res.end(html);
+});
+
 // ===== /tv — versão mínima pra TV antiga (ex.: AOC LE32S5970s 2019, Linux) =====
 // HTML renderizado no servidor, sem framework, sem imagens, sem JS obrigatório:
 // buscar e tocar funcionam só com links/formulário GET. Um script ES5 curtinho
