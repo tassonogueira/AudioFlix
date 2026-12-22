@@ -832,14 +832,24 @@ app.get('/api/music/download-full-track', async (req, res) => {
     const ext = isVideo ? 'mp4' : 'mp3';
     const contentType = isVideo ? 'video/mp4' : 'audio/mpeg';
 
+    const inline = req.query.inline === '1';
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(safeFilename)}.${ext}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}.${ext}`
+      `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(safeFilename)}.${ext}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}.${ext}`
     );
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', size);
-
-    const readStream = fs.createReadStream(filePath);
+    res.setHeader('Accept-Ranges', 'bytes');
+    let start = 0; let end = size - 1;
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+    if (m && (m[1] || m[2])) {
+      if (m[1]) start = parseInt(m[1], 10);
+      if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
+      if (!m[1] && m[2]) { start = Math.max(0, size - parseInt(m[2], 10)); end = size - 1; }
+      if (start > end || start >= size) { res.setHeader('Content-Range', `bytes */${size}`); return res.status(416).end(); }
+      res.status(206); res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+    }
+    res.setHeader('Content-Length', end - start + 1);
+    const readStream = fs.createReadStream(filePath, { start, end });
     readStream.pipe(res);
 
     const cleanup = () => {
@@ -2915,7 +2925,7 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
   const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<title>' + tvEsc(title) + '</title><style>'
-    + 'body{margin:0;background:#0b0b10;color:#f2f2f5;font-family:Arial,Helvetica,sans-serif}'
+    + '*{cursor:none!important}body{margin:0;background:#0b0b10;color:#f2f2f5;font-family:Arial,Helvetica,sans-serif}'
     + '.w{max-width:1000px;margin:0 auto;padding:28px 36px}'
     + 'h1{font-size:40px;margin:0 0 6px}h1 span{color:#e50914}'
     + 'p{font-size:19px;color:#b9b9c4}'
@@ -2923,7 +2933,7 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
     + 'button{font-size:24px;padding:13px 24px;border:0;border-radius:8px;background:#e50914;color:#fff}'
     + 'a.item{display:block;background:#17171f;color:#fff;text-decoration:none;border:2px solid #2a2a35;border-radius:10px;padding:15px 18px;margin:0 0 10px;font-size:23px}'
     + 'a.item small{display:block;color:#a7a7b3;font-size:18px;margin-top:3px}'
-    + 'a:focus,button:focus,input:focus{outline:4px solid #fff;outline-offset:2px}'
+    + 'a:focus,button:focus,input:focus{outline:5px solid #22c55e;outline-offset:3px;background:#1d2b1d!important}'
     + 'audio{width:100%;margin:14px 0}'
     + '.diag{color:#777;font-size:15px;word-break:break-all}'
     + 'a{color:#7dd3fc}'
@@ -2939,11 +2949,15 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
     + 'document.onkeydown=function(e){e=e||window.event;var c=e.keyCode||e.which;'
     + 'var n=document.querySelectorAll("a.item,input,button"),i=-1,j;'
     + 'for(j=0;j<n.length;j++)if(n[j]===document.activeElement)i=j;'
-    + 'if(c===40&&i<n.length-1){n[i+1].focus();return false}'
-    + 'if(c===38&&i>0){n[i-1].focus();return false}'
+    + 'if((c===40||c===39)&&i<n.length-1){n[i+1].focus();return false}'
+    + 'if((c===38||c===37)&&i>0){n[i-1].focus();return false}'
+    + 'if(c===13&&document.activeElement&&document.activeElement.tagName==="A"){location.href=document.activeElement.href;return false}'
     + 'if(c===179||c===19){var a=document.getElementById("audio");if(a){if(a.paused)a.play();else a.pause()}return false}'
     + '};'
-    + 'var f=document.querySelector("a.item")||document.getElementById("q");if(f)f.focus();'
+    + 'var au=document.getElementById("audio");if(au){var tries=0;var go=function(){try{au.load();var pr=au.play();if(pr&&pr.catch)pr.catch(function(){})}catch(e){}};au.addEventListener("canplay",function(){try{au.play()}catch(e){}});au.addEventListener("error",function(){if(tries++<2)setTimeout(go,1500)});setTimeout(go,300);setTimeout(function(){if(au.paused&&au.readyState<3)go()},4000)}'
+    + 'var nx=document.getElementById("next");if(au&&nx)au.addEventListener("ended",function(){location.href=nx.href});'
+    + 'if(au){var dur=parseInt(au.getAttribute("data-dur")||"0",10);var bar=document.getElementById("bar");var tm=document.getElementById("time");var fmt=function(x){x=Math.max(0,Math.floor(x));return Math.floor(x/60)+":"+("0"+(x%60)).slice(-2)};au.addEventListener("timeupdate",function(){var d=dur||au.duration;if(bar&&d&&isFinite(d))bar.style.width=Math.min(100,au.currentTime/d*100)+"%";if(tm)tm.innerHTML=fmt(au.currentTime)+(d&&isFinite(d)?" / "+fmt(d):"")})}'
+    + 'var f=document.getElementById("audio")||document.querySelector("a.item")||document.getElementById("q");if(f)f.focus();'
     + '</script></body></html>';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
@@ -2996,7 +3010,8 @@ app.get('/tv', async (req, res) => {
     for (const s of items) {
       const href = '/tv/play?title=' + encodeURIComponent(s.trackName || '')
         + '&artist=' + encodeURIComponent(s.artistName || '')
-        + '&q=' + encodeURIComponent(q);
+        + '&q=' + encodeURIComponent(q)
+        + (s.trackTimeMillis ? '&dur=' + Math.round(s.trackTimeMillis / 1000) : '');
       body += '<a class="item" href="' + tvEsc(href) + '">' + tvEsc(s.trackName)
         + '<small>' + tvEsc(s.artistName) + (s.collectionName ? ' — ' + tvEsc(s.collectionName) : '') + '</small></a>';
     }
@@ -3004,26 +3019,139 @@ app.get('/tv', async (req, res) => {
   return tvSend(req, res, 'AudioFlix TV — ' + q, body);
 });
 
-app.get('/tv/play', (req, res) => {
+
+// /api/tv/stream.mp3 — stream progressivo pra TV antiga: transcodifica pra MP3
+// 128k e entrega os primeiros bytes assim que chegam, sem baixar a faixa
+// inteira nem esperar loudnorm (que exige a faixa completa). Cache MP3
+// normalizado, quando já existe, é servido com Range.
+app.get('/api/tv/stream.mp3', async (req, res) => {
+  const title = String(req.query.title || '').trim();
+  const artist = String(req.query.artist || '').trim();
+  let videoId = String(req.query.youtubeId || '').trim();
+  if (!title && !videoId) return res.status(400).end('title obrigatorio');
+  const { cleanArtist, cleanSong } = extractCleanArtistAndSong(title, artist);
+  // Cache MP3 já normalizado: Range instantâneo.
+  try {
+    for (const dir of [CACHE_DIR, LEGACY_CACHE_DIR].filter(d => fs.existsSync(d))) {
+      const files = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.mp3'));
+      const sC = cleanSong.toLowerCase().replace(/[^a-z0-9]/g, '_');
+      const aC = cleanArtist.toLowerCase().replace(/[^a-z0-9]/g, '_');
+      const hit = files.find(f => { const l = f.toLowerCase(); return sC && l.includes(sC) && (!aC || l.includes(aC)); });
+      if (hit) {
+        const fp = path.join(dir, hit); const size = fs.statSync(fp).size;
+        if (size > 150000) {
+          res.setHeader('Content-Type', 'audio/mpeg'); res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Disposition', 'inline; filename="audioflix-tv.mp3"');
+          let start = 0; let end = size - 1;
+          const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+          if (m && (m[1] || m[2])) {
+            if (m[1]) start = parseInt(m[1], 10);
+            if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
+            if (!m[1] && m[2]) { start = Math.max(0, size - parseInt(m[2], 10)); end = size - 1; }
+            if (start > end || start >= size) { res.setHeader('Content-Range', `bytes */${size}`); return res.status(416).end(); }
+            res.status(206); res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+          }
+          res.setHeader('Content-Length', end - start + 1);
+          return fs.createReadStream(fp, { start, end }).pipe(res);
+        }
+      }
+    }
+  } catch {}
+  // Sem cache: yt-dlp pipe -> ffmpeg MP3 progressivo (YouTube, depois SoundCloud).
+  // Headers só depois do 1º chunk MP3: se a fonte falhar, tenta a próxima.
+  try {
+    if (!videoId) {
+      try { const r = await yts(`${cleanArtist} ${cleanSong}`.trim()); videoId = r.videos?.[0]?.videoId || ''; } catch {}
+    }
+    const candidates: { args: string[] }[] = [];
+    if (videoId) candidates.push({ args: getYtDlpBaseArgs(['--no-playlist','--no-warnings','--ignore-errors','-f','ba/b/140/251/18','-o','-',`https://www.youtube.com/watch?v=${videoId}`]) });
+    const q = `${cleanArtist} ${cleanSong}`.trim();
+    if (q) candidates.push({ args: ['-4','--no-playlist','--no-warnings','--ignore-errors','--match-filter','duration > 75 & !is_live','--max-downloads','1','-f','bestaudio[format_id!*=preview]/bestaudio','-o','-',`scsearch8:${q}`] });
+    for (const cand of candidates) {
+      const ok = await new Promise<boolean>((resolve) => {
+        const yt = spawn(ytDlpPath, cand.args, { cwd: '/tmp', env: { ...process.env, PYTHONWARNINGS: 'ignore' } });
+        const ff = spawn('ffmpeg', ['-hide_banner','-loglevel','error','-i','pipe:0','-vn',
+          '-af','dynaudnorm=f=250:g=15:m=8','-codec:a','libmp3lame','-b:a','128k','-ar','44100',
+          '-flush_packets','1','-f','mp3','pipe:1'], { stdio: ['pipe','pipe','pipe'] });
+        let started = false; let done = false;
+        const finish = (v: boolean) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+        const killAll = () => { try { yt.kill('SIGKILL'); } catch {} try { ff.kill('SIGKILL'); } catch {} };
+        const timer = setTimeout(() => { if (!started) { killAll(); finish(false); } }, 20000);
+        yt.stderr.on('data', () => {}); ff.stderr.on('data', () => {});
+        yt.stdout.pipe(ff.stdin);
+        ff.stdin.on('error', () => {});
+        ff.stdout.once('data', (chunk: Buffer) => {
+          started = true; clearTimeout(timer);
+          res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'none',
+            'Content-Disposition': 'inline; filename="audioflix-tv.mp3"',
+            'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+          res.write(chunk);
+          ff.stdout.pipe(res);
+          finish(true);
+        });
+        ff.once('error', () => { if (!started) finish(false); });
+        ff.once('close', () => { if (!started) finish(false); else { try { res.end(); } catch {} } });
+        yt.once('error', () => { try { ff.stdin.end(); } catch {} });
+        req.once('close', killAll); res.once('close', killAll);
+      });
+      if (ok) return;
+      if (res.headersSent || res.writableEnded) return;
+    }
+    return res.status(502).end('stream indisponivel');
+  } catch (e: any) {
+    if (!res.headersSent) return res.status(502).end('stream indisponivel');
+    try { res.end(); } catch {}
+  }
+});
+
+app.get('/tv/play', async (req, res) => {
   const title = String(req.query.title || '').trim().slice(0, 160);
   const artist = String(req.query.artist || '').trim().slice(0, 160);
   const q = String(req.query.q || '').trim().slice(0, 120);
-  const mode = String(req.query.mode || 'mp3');
+  const mode = String(req.query.mode || 'stream');
   if (!title) return tvSend(req, res, 'AudioFlix TV', tvForm(q) + '<p>Escolhe uma música na busca.</p>');
   const params = '?title=' + encodeURIComponent(title) + '&artist=' + encodeURIComponent(artist);
   // MP3 inline normalizado: formato que TV antiga decodifica. Stream é mais
   // rápido pra começar, mas pode vir em webm que ela não toca — fica como opção.
-  const src = mode === 'stream'
-    ? '/api/music/stream-audio' + params
-    : '/api/music/download-full-track' + params + '&inline=1';
-  const outro = mode === 'stream'
-    ? '<a href="/tv/play' + tvEsc(params) + '&q=' + encodeURIComponent(q) + '">Não tocou? Tentar MP3 compatível</a>'
-    : '<a href="/tv/play' + tvEsc(params) + '&mode=stream&q=' + encodeURIComponent(q) + '">Demorou? Tentar stream rápido</a>';
+  const src = mode === 'mp3'
+    ? '/api/music/download-full-track' + params + '&inline=1'
+    : '/api/tv/stream.mp3' + params;
+  const outro = mode === 'mp3'
+    ? '<a href="/tv/play' + tvEsc(params) + '&q=' + encodeURIComponent(q) + '">Tentar stream rápido</a>'
+    : '<a href="/tv/play' + tvEsc(params) + '&mode=mp3&q=' + encodeURIComponent(q) + '">Não tocou? Tentar MP3 completo</a>';
+  const dur = parseInt(String(req.query.dur || '0'), 10) || 0;
+  let proximas: any[] = [];
+  try {
+    const resp = await fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(artist || title) + '&entity=song&country=BR&limit=25', { signal: AbortSignal.timeout(6000) });
+    const data: any = await resp.json(); const seen = new Set<string>();
+    for (const t of data.results || []) {
+      const k = String(t.trackName || '').toLowerCase();
+      if (!t.trackName || k === title.toLowerCase() || seen.has(k)) continue;
+      seen.add(k); proximas.push(t); if (proximas.length >= 8) break;
+    }
+  } catch {}
+  const nextHref = proximas.length ? '/tv/play?title=' + encodeURIComponent(proximas[0].trackName || '')
+    + '&artist=' + encodeURIComponent(proximas[0].artistName || '') + '&q=' + encodeURIComponent(q)
+    + (proximas[0].trackTimeMillis ? '&dur=' + Math.round(proximas[0].trackTimeMillis / 1000) : '') : '';
+  let fila = '';
+  if (proximas.length) {
+    fila = '<p>Próximas:</p>';
+    proximas.forEach((t: any, i: number) => {
+      const h = '/tv/play?title=' + encodeURIComponent(t.trackName || '') + '&artist=' + encodeURIComponent(t.artistName || '')
+        + '&q=' + encodeURIComponent(q) + (t.trackTimeMillis ? '&dur=' + Math.round(t.trackTimeMillis / 1000) : '');
+      fila += '<a class="item"' + (i === 0 ? ' id="next"' : '') + ' href="' + tvEsc(h) + '">' + tvEsc(t.trackName)
+        + '<small>' + tvEsc(t.artistName) + '</small></a>';
+    });
+  }
   const body = '<p>Tocando:</p><p style="font-size:28px;color:#fff"><b>' + tvEsc(title) + '</b>'
     + (artist ? ' — ' + tvEsc(artist) : '') + '</p>'
-    + '<audio id="audio" controls autoplay preload="auto" src="' + tvEsc(src) + '"></audio>'
+    + '<audio id="audio" controls autoplay preload="auto" data-dur="' + dur + '" src="' + tvEsc(src) + '"></audio>'
+    + '<div style="height:14px;background:#2a2a35;border-radius:7px"><div id="bar" style="height:14px;width:0;background:#22c55e;border-radius:7px"></div></div>'
+    + '<p id="time">0:00' + (dur ? ' / ' + Math.floor(dur / 60) + ':' + String(dur % 60).padStart(2, '0') : '') + '</p>'
+    + (nextHref ? '<p><a class="item" href="' + tvEsc(nextHref) + '">⏭ Próxima música</a></p>' : '')
+    + fila
     + '<p>Se não começar sozinho, aperta OK/play. Volume é no controle da TV. '
-    + 'O MP3 pode levar um pouco pra preparar na primeira vez.</p>'
+    + 'Stream rápido: começa a tocar sem baixar a música inteira.</p>'
     + '<p>' + outro + '</p>'
     + '<p><a href="/tv?q=' + encodeURIComponent(q || artist || title) + '">Voltar pra busca</a></p>'
     + tvForm(q);
