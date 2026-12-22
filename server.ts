@@ -2949,6 +2949,8 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
     + 'document.onkeydown=function(e){e=e||window.event;var c=e.keyCode||e.which;'
     + 'var n=document.querySelectorAll("a.item,input,button"),i=-1,j;'
     + 'for(j=0;j<n.length;j++)if(n[j]===document.activeElement)i=j;'
+    + 'if(c===27){var sg=document.getElementById("sug");if(sg)sg.innerHTML="";var qq=document.getElementById("q");if(qq)qq.focus();return false}'
+    + 'if(c===40&&document.activeElement&&document.activeElement.id==="q"){var fa=document.querySelector("#sug a.item");if(fa){fa.focus();return false}}'
     + 'if((c===40||c===39)&&i<n.length-1){n[i+1].focus();return false}'
     + 'if((c===38||c===37)&&i>0){n[i-1].focus();return false}'
     + 'if(c===13&&document.activeElement&&document.activeElement.tagName==="A"){location.href=document.activeElement.href;return false}'
@@ -2957,6 +2959,14 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
     + 'var au=document.getElementById("audio");if(au){var tries=0;var go=function(){try{au.load();var pr=au.play();if(pr&&pr.catch)pr.catch(function(){})}catch(e){}};au.addEventListener("canplay",function(){try{au.play()}catch(e){}});au.addEventListener("error",function(){if(tries++<2)setTimeout(go,1500)});setTimeout(go,300);setTimeout(function(){if(au.paused&&au.readyState<3)go()},4000)}'
     + 'var nx=document.getElementById("next");if(au&&nx)au.addEventListener("ended",function(){location.href=nx.href});'
     + 'if(au){var dur=parseInt(au.getAttribute("data-dur")||"0",10);var bar=document.getElementById("bar");var tm=document.getElementById("time");var fmt=function(x){x=Math.max(0,Math.floor(x));return Math.floor(x/60)+":"+("0"+(x%60)).slice(-2)};au.addEventListener("timeupdate",function(){var d=dur||au.duration;if(bar&&d&&isFinite(d))bar.style.width=Math.min(100,au.currentTime/d*100)+"%";if(tm)tm.innerHTML=fmt(au.currentTime)+(d&&isFinite(d)?" / "+fmt(d):"")})}'
+
+    + 'var qin=document.getElementById("q"),sug=document.getElementById("sug"),st=null,lastQ="";'
+    + 'function escT(x){return String(x||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}'
+    + 'function doSug(){var v=qin.value.replace(/^\\s+|\\s+$/g,"");if(v.length<2||v===lastQ){if(v.length<2)sug.innerHTML="";return}lastQ=v;'
+    + 'var x=new XMLHttpRequest();x.open("GET","/api/tv/suggest?q="+encodeURIComponent(v),true);'
+    + 'x.onreadystatechange=function(){if(x.readyState!==4)return;if(qin.value.replace(/^\\s+|\\s+$/g,"")!==v)return;'
+    + 'try{var arr=JSON.parse(x.responseText),h="",i;for(i=0;i<arr.length;i++)h+="<a class=\\"item\\" href=\\""+arr[i].href+"\\">"+escT(arr[i].label)+"<small>"+escT(arr[i].sub)+"</small></a>";sug.innerHTML=h}catch(e){sug.innerHTML=""}};x.send()}'
+    + 'if(qin&&sug){qin.onkeyup=function(e){e=e||window.event;var c=e.keyCode||e.which;if(c===40||c===38||c===13||c===27)return;clearTimeout(st);st=setTimeout(doSug,450)}}'
     + 'var f=document.getElementById("audio")||document.querySelector("a.item")||document.getElementById("q");if(f)f.focus();'
     + '</script></body></html>';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -2976,9 +2986,40 @@ function tvSend(req: express.Request, res: express.Response, title: string, body
 function tvForm(q: string): string {
   return '<p>Versão leve pra TV antiga: buscar e tocar. Setas escolhem, OK toca.</p>'
     + '<form method="get" action="/tv">'
-    + '<input id="q" name="q" type="text" value="' + tvEsc(q) + '" placeholder="Buscar música ou artista"> '
-    + '<button type="submit">Buscar</button></form>';
+    + '<input id="q" name="q" type="text" autocomplete="off" value="' + tvEsc(q) + '" placeholder="Buscar música ou artista"> '
+    + '<button type="submit">Buscar</button></form><div id="sug"></div>';
 }
+
+
+app.get('/api/tv/suggest', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 80);
+  res.setHeader('Cache-Control', 'no-cache');
+  if (q.length < 2) return res.json([]);
+  try {
+    const resp = await fetch(
+      'https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&entity=song&country=BR&limit=15',
+      { signal: AbortSignal.timeout(6000) }
+    );
+    const data: any = await resp.json();
+    const seen = new Set<string>(); const out: any[] = [];
+    for (const s of data.results || []) {
+      if (!s.trackName) continue;
+      const key = (String(s.trackName) + '|' + String(s.artistName || '')).toLowerCase();
+      if (seen.has(key)) continue; seen.add(key);
+      out.push({
+        label: s.trackName,
+        sub: s.artistName || '',
+        href: '/tv/play?title=' + encodeURIComponent(s.trackName || '')
+          + '&artist=' + encodeURIComponent(s.artistName || '')
+          + '&q=' + encodeURIComponent(q)
+          + (s.trackTimeMillis ? '&dur=' + Math.round(s.trackTimeMillis / 1000) : '')
+          + (s.artworkUrl100 ? '&img=' + encodeURIComponent(s.artworkUrl100) : ''),
+      });
+      if (out.length >= 6) break;
+    }
+    return res.json(out);
+  } catch { return res.json([]); }
+});
 
 app.get('/tv', async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 120);
